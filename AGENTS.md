@@ -18,6 +18,7 @@ Personal macOS setup managed with [chezmoi](https://www.chezmoi.io/). macOS only
 │   │   ├── run_onchange_after_brew-bundle.sh.tmpl    # brew bundle install when the Brewfile changes
 │   │   ├── run_onchange_after_fseventsd-watchdog.sh.tmpl  # root-owned memory guard
 │   │   ├── run_after_sync-agy-memory.py             # register memory hooks in personal T3 profiles
+│   │   ├── run_onchange_after_codex-agent-path.py.tmpl  # set BASH_ENV in Codex's config to agent-path.sh
 │   │   ├── run_onchange_after_link-skills.sh.tmpl    # clone kiliantyler/skills if missing, link its skills
 │   │   └── run_once_after_set-login-shell.sh.tmpl    # chsh to Homebrew bash, launchctl setenv SHELL
 │   ├── dot_bashrc, dot_bash_profile                  # the shell config
@@ -27,6 +28,7 @@ Personal macOS setup managed with [chezmoi](https://www.chezmoi.io/). macOS only
 │   ├── private_dot_gitconfig.tmpl                    # one file, ssh signing with ~/.ssh/id_ed25519
 │   ├── private_dot_ssh/private_config                # Apple ssh-agent + Keychain; 1Password only for unifi-dm
 │   ├── private_dot_config/
+│   │   ├── agent-path.sh                             # puts ~/.local/agent-bin first on PATH; sourced per harness
 │   │   ├── deployer/conf.d/                          # app registrations; encrypt private settings with `chezmoi add --encrypt`
 │   │   ├── homebrew/Brewfile.tmpl                    # source of truth for brew formulae and casks
 │   │   ├── mise/config.toml.tmpl                     # source of truth for CLI tools ([[ ]] delimiters)
@@ -64,7 +66,7 @@ Before writing or changing a source name prefix, script, template or external, r
 - Packages: edit `Brewfile` or `mise/config.toml`, then `chezmoi apply`. The brew script installs only; removals are `brew uninstall` by hand.
 - Shell: bash 5 from Homebrew. PATH puts mise shims first so tools resolve in `bash -c` without `mise activate`.
 - Global agent instructions: edit `dotfiles/.chezmoitemplates/agent-instructions.md`, then `chezmoi apply`. It renders `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md`, varying sections by the per-agent tool table at its top; the rendered files are output, never sources.
-- Agent detection: `is_agent` in `dot_bashrc` is the only check for an agent shell; add new agents there. Agent shells get `~/.local/agent-bin` first on PATH.
+- Agent detection: `is_agent` in `dot_bashrc` is the only check for an agent shell; add new agents there. Agent shells get `~/.local/agent-bin` first on PATH from `~/.config/agent-path.sh`, which `dot_bashrc` sources for `is_agent`. A harness whose tool shells do not read the profile at command time sources that file itself: Claude Code from the `SessionStart` hook in its settings, Codex through `BASH_ENV` in `~/.codex/config.toml`. After adding a harness, run `command -v op` in one of its sessions; it must print `~/.local/agent-bin/op`.
 - Prompt: interactive bash only. `is_agent` or `TERM_PROGRAM=claude-desktop` gets plain `PS1='\w \$ '`; every other interactive shell gets starship from Homebrew, with its init cached in `~/.cache/starship/init.bash` keyed to the binary path. Non-interactive shells get no prompt code.
 - Git signing: ssh format, `~/.ssh/id_ed25519`, verified via `~/.config/git/allowed-signers`. GitHub access is https through `gh auth git-credential`.
 - Edit configs that apps rewrite (VS Code, mise after `mise use`) in place, then `chezmoi re-add`.

@@ -20,6 +20,7 @@ import { FileTree } from "@astrojs/starlight/components";
     - run_onchange_after_brew-bundle.sh.tmpl
     - run_onchange_after_fseventsd-watchdog.sh.tmpl
     - run_after_sync-agy-memory.py
+    - run_onchange_after_codex-agent-path.py.tmpl
     - run_onchange_after_link-skills.sh.tmpl
     - run_once_after_set-login-shell.sh.tmpl
   - dot_bashrc
@@ -34,6 +35,7 @@ import { FileTree } from "@astrojs/starlight/components";
   - private_dot_ssh/
     - private_config
   - private_dot_config/
+    - agent-path.sh puts the agent-only `op` first on PATH
     - deployer/conf.d/ app registrations, encrypted when they contain private settings
     - homebrew/Brewfile
     - mise/config.toml

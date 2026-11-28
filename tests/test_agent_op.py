@@ -1,12 +1,21 @@
-"""The agent `op` wrapper sends each command to Connect or the service account."""
+"""The agent `op` wrapper sends each command to Connect or the service account, and agent shells find it first."""
 from pathlib import Path
+import json
 import os
+import re
+import runpy
+import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
-WRAPPER = Path(__file__).resolve().parents[1] / 'dotfiles/private_dot_local/agent-bin/executable_op'
-BASHRC = Path(__file__).resolve().parents[1] / 'dotfiles/dot_bashrc'
+SOURCE = Path(__file__).resolve().parents[1] / 'dotfiles'
+WRAPPER = SOURCE / 'private_dot_local/agent-bin/executable_op'
+BASHRC = SOURCE / 'dot_bashrc'
+AGENT_PATH = SOURCE / 'private_dot_config/agent-path.sh'
+CLAUDE_SETTINGS = SOURCE / 'dot_claude/private_settings.json.tmpl'
+CODEX_SCRIPT = SOURCE / '.chezmoiscripts/run_onchange_after_codex-agent-path.py.tmpl'
 TOKENS = ('OP_CONNECT_HOST', 'OP_CONNECT_TOKEN', 'OP_SERVICE_ACCOUNT_TOKEN')
 
 
@@ -63,24 +72,57 @@ class AgentOpTests(unittest.TestCase):
 
 
 class AgentShellTests(unittest.TestCase):
-    """`~/.bashrc` puts the wrapper's folder first on PATH for an agent, and nowhere for a person."""
+    """The wrapper's folder is first on PATH in an agent's shell, and nowhere in a person's."""
 
-    def path(self, **marker):
-        with tempfile.TemporaryDirectory() as home:
-            env = {'HOME': home, 'PATH': '/usr/bin:/bin', **marker}
-            out = subprocess.run(['bash', '--noprofile', '--norc', '-c', f'. "{BASHRC}"; echo "$PATH"'],
-                                 env=env, capture_output=True, text=True, check=True)
-            return out.stdout.strip().replace(home, '~').split(':')
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        (self.home / '.config').mkdir()
+        shutil.copy(AGENT_PATH, self.home / '.config/agent-path.sh')
+
+    def path(self, script=':', **env):
+        """PATH inside a bash that starts without the profile, as a tool shell does, once it has run `script`."""
+        out = subprocess.run(['bash', '--noprofile', '--norc', '-c', f'{script}; echo "$PATH"'],
+                             env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin', **env},
+                             capture_output=True, text=True, check=True)
+        return out.stdout.strip().replace(str(self.home), '~').split(':')
 
     def test_each_agent_marker_puts_the_wrapper_first(self):
-        # CLAUDE_CODE_ENTRYPOINT is all Claude Code has set when it reads the profile to fix its tool shells' PATH;
-        # CLAUDECODE only appears in the tool shells themselves, which do not read the profile again.
         for marker in ('CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID', 'ANTIGRAVITY_AGENT'):
             with self.subTest(marker=marker):
-                self.assertEqual(self.path(**{marker: '1'})[0], '~/.local/agent-bin')
+                self.assertEqual(self.path(f'. "{BASHRC}"', **{marker: '1'})[0], '~/.local/agent-bin')
 
     def test_a_shell_with_no_marker_keeps_the_real_op(self):
-        self.assertNotIn('~/.local/agent-bin', self.path())
+        self.assertNotIn('~/.local/agent-bin', self.path(f'. "{BASHRC}"'))
+
+    def test_a_claude_tool_shell_gets_the_wrapper_from_the_session_hook(self):
+        # Claude Code gives its tool shells its own PATH, not the profile's, then runs the file its SessionStart
+        # hook wrote.
+        hook = json.loads(re.search(r'"command": (".*CLAUDE_ENV_FILE.*")$', CLAUDE_SETTINGS.read_text(), re.M)[1])
+        env_file = self.home / 'session-env.sh'
+        subprocess.run(['bash', '-c', hook], check=True,
+                       env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'CLAUDE_ENV_FILE': str(env_file)})
+        self.assertEqual(self.path(f'. "{env_file}"')[0], '~/.local/agent-bin')
+
+    def test_a_codex_tool_shell_gets_the_wrapper_from_bash_env(self):
+        # Codex reads the profile before CODEX_THREAD_ID is set, then starts each command in a `bash -c` that
+        # reads only BASH_ENV. Its config is Codex's own file, so the script adds one key and keeps the rest.
+        configure = runpy.run_path(str(CODEX_SCRIPT))['configure']
+        config = self.home / '.codex/config.toml'
+        config.parent.mkdir()
+        for existing in ('model = "kept"\n',
+                         '[shell_environment_policy.set]\nKEPT = "kept"\n\n[tui]\ntheme = "kept"\n'):
+            with self.subTest(existing=existing):
+                config.write_text(existing)
+                configure(self.home)
+                configure(self.home)
+                written = tomllib.loads(config.read_text())
+                bash_env = written['shell_environment_policy']['set'].pop('BASH_ENV')
+                self.assertEqual(self.path(BASH_ENV=bash_env)[0], '~/.local/agent-bin')
+                kept = tomllib.loads(existing)
+                kept.setdefault('shell_environment_policy', {}).setdefault('set', {})
+                self.assertEqual(written, kept)
 
 
 if __name__ == '__main__':

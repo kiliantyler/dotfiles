@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Start every Codex tool shell through ~/.config/agent-path.sh, by setting BASH_ENV in Codex's config."""
+# Codex rewrites its config, so chezmoi owns this one key and not the file.
+# Codex config has BASH_ENV: {{ $config := joinPath .chezmoi.homeDir ".codex/config.toml" }}{{ if stat $config }}{{ include $config | contains "BASH_ENV" }}{{ else }}no config{{ end }}
+import os
+import shutil
+import sys
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+TABLE = "[shell_environment_policy.set]"
+
+
+def configure(home):
+    config = home / ".codex/config.toml"
+    if not config.is_file():
+        return
+    import tomllib  # Python 3.11+. Imported here so a new Mac, with no Codex config yet, runs on the system Python.
+
+    value = f"{home}/.config/agent-path.sh"
+    line = f'BASH_ENV = "{value}"'
+    text = config.read_text()
+    updated = text.replace(TABLE, f"{TABLE}\n{line}", 1) if TABLE in text else f"{text.rstrip()}\n\n{TABLE}\n{line}\n"
+    try:
+        if tomllib.loads(text).get("shell_environment_policy", {}).get("set", {}).get("BASH_ENV") == value:
+            return
+        tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as error:
+        # A config Codex could not load is worse than a missing key: leave it and say why.
+        print(f"codex-agent-path: left {config} unchanged: {error}", file=sys.stderr)
+        return
+    with NamedTemporaryFile(mode="w", dir=config.parent, delete=False) as handle:
+        handle.write(updated)
+    shutil.copymode(config, handle.name)
+    os.replace(handle.name, config)
+
+
+if __name__ == "__main__":
+    configure(Path.home())

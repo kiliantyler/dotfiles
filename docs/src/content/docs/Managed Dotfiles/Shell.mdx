@@ -14,11 +14,11 @@ Homebrew bash 5 is the login shell. The whole configuration is one file.
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
 
 # The one place that knows how coding agents mark their shells. Add or fix agents here only.
-# Claude Code reads this file once, before its tool shells exist, to fix their PATH: all it has set then is
-# CLAUDE_CODE_ENTRYPOINT. CLAUDECODE comes later, in the tool shells, which do not read this file again.
 is_agent() { [ -n "${CLAUDECODE:-}${CLAUDE_CODE_ENTRYPOINT:-}${CODEX_THREAD_ID:-}${ANTIGRAVITY_AGENT:-}" ]; }
 # Agents get ~/.local/agent-bin first: an `op` that uses Connect and a service account instead of Touch ID.
-is_agent && PATH="$HOME/.local/agent-bin:$PATH"
+# This line alone does not reach Claude Code or Codex tool shells (agent-path.sh says why), so each of them also
+# sources agent-path.sh as a command starts: Claude Code from its SessionStart hook, Codex through BASH_ENV.
+is_agent && . "$HOME/.config/agent-path.sh"
 
 export EDITOR="code --wait"
 export VISUAL="$EDITOR"
@@ -57,8 +57,8 @@ esac
 ```
 
 - mise shims come first so every tool resolves without `mise activate`, including in `bash -c`.
-- `is_agent` is the one check for "a coding agent runs this shell". It reads the variables each agent sets: `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT` (Claude Code), `CODEX_THREAD_ID` (Codex), `ANTIGRAVITY_AGENT` (Antigravity). Claude Code needs both: it reads the profile once to fix its tool shells' `PATH`, when only `CLAUDE_CODE_ENTRYPOINT` is set, and sets `CLAUDECODE` in the tool shells afterwards. Add or fix an agent there only.
-- Agent shells get `~/.local/agent-bin` first on `PATH`. See [1Password for agents](#1password-for-agents).
+- `is_agent` is the one check for "a coding agent runs this shell". It reads the variables each agent sets: `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT` (Claude Code), `CODEX_THREAD_ID` (Codex), `ANTIGRAVITY_AGENT` (Antigravity). Claude Code sets `CLAUDE_CODE_ENTRYPOINT` when it reads the profile and `CLAUDECODE` in its tool shells. Add or fix an agent there only.
+- Agent shells get `~/.local/agent-bin` first on `PATH`, through `~/.config/agent-path.sh`. See [1Password for agents](#1password-for-agents).
 - `~/.config/secrets.env` is where API keys go. It is untracked and mode 600. The Codex secrets file is sourced too so both agents see the same variables.
 - `~/.config/work/env.sh` exists only on work machines; see the work profile in `AGENTS.md`.
 - Everything under `case $- in *i*)` runs only in interactive shells. `bash -c` and agent tool calls never reach it.
@@ -92,6 +92,20 @@ Agents read and write 1Password without Touch ID; your own `op` still uses the d
 | everything else | service account | Full CLI; counts toward the plan's daily request cap |
 
 The wrapper reads `OP_AGENT_CONNECT_HOST`, `OP_AGENT_CONNECT_TOKEN` and `OP_AGENT_SA_TOKEN` from `~/.config/op/agent.env` (untracked, mode 600). It is not `~/.config/secrets.env`, because that file is sourced into human shells too, and `OP_SERVICE_ACCOUNT_TOKEN` there would take over your own `op`. Without the file the wrapper runs the real `op` unchanged. `tests/test_agent_op.py` covers the routing.
+
+### How the wrapper gets on `PATH`
+
+`~/.config/agent-path.sh` is one line that puts `~/.local/agent-bin` first on `PATH` unless it is already first. Three things source it:
+
+| Shell | Sourced by | Why |
+|---|---|---|
+| Any shell that reads `~/.bashrc` with an agent marker set (Antigravity's `zsh -c`, a login shell an agent starts) | `~/.bashrc`, when `is_agent` | The profile runs in the shell that runs the command |
+| Claude Code tool shells | A `SessionStart` hook in `~/.claude/settings.json` writes `. "$HOME/.config/agent-path.sh"` to `$CLAUDE_ENV_FILE`, which Claude Code runs ahead of every Bash command | Claude Code reads the profile once for its shell snapshot, then writes its own `PATH` into the snapshot over the profile's |
+| Codex tool shells | `BASH_ENV` under `[shell_environment_policy.set]` in `~/.codex/config.toml` | Codex snapshots a login shell before `CODEX_THREAD_ID` is set, then runs each command in a non-login `bash -c`, which reads only `BASH_ENV` |
+
+Codex rewrites `~/.codex/config.toml`, so chezmoi does not manage the file. `run_onchange_after_codex-agent-path.py` adds the one key on `chezmoi apply`, keeps everything else, and leaves the file alone when the result would not parse. It runs again whenever the key goes missing.
+
+A person's shell sources none of the three, so `op` there stays the Touch ID one. To check an agent shell, run `command -v op` in a new session: it prints `~/.local/agent-bin/op`. `tests/test_agent_op.py` covers all three paths.
 
 ## `~/.zshenv`
 

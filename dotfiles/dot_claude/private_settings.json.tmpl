@@ -33,6 +33,14 @@
   "hooks": {
     "SessionStart": [
       {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo '. \"$HOME/.config/agent-path.sh\"' > \"$CLAUDE_ENV_FILE\""
+          }
+        ]
+      },
+      {
         "matcher": "compact|resume",
         "hooks": [
           {
