@@ -15,7 +15,7 @@ sidebar:
 
 ## T3 PR watch hooks
 
-T3 Code runs Claude Code, Codex and Antigravity. In a T3 thread (`T3CODE_THREAD_ID` set), each of them runs `~/.agents/hooks/t3-pr-watch.sh`, which answers each agent's hook events in its own format:
+T3 Code runs Claude Code, Codex and Antigravity. Each runs `~/.agents/hooks/t3-pr-watch.sh` and receives responses in its own hook format. The script scopes its checks to the current T3 thread. When Codex leaves `T3CODE_THREAD_ID` out of the hook environment, the script resolves the hook's session ID through T3's local thread bindings.
 
 | Agent | Registered in | Events |
 |---|---|---|
@@ -24,6 +24,7 @@ T3 Code runs Claude Code, Codex and Antigravity. In a T3 thread (`T3CODE_THREAD_
 | Antigravity | `~/.gemini/config/hooks.json` | `SessionStart`, `Stop` |
 
 - **Stop**: the script reads the thread with `t3 thread show --json`. When an open PR linked to the thread is not watched, and `gh pr view` confirms it is still open (T3's snapshot lags a merge), it keeps the turn going once with a reason that names the PR. The agent then re-arms the watch, or ends the turn again if it handed the PR back on purpose. T3's own wake text tells the agent not to list a PR again, so the end-of-turn check cannot rely on instructions alone. A turn the hook already extended stops: Claude Code and Codex send `stop_hook_active`; Antigravity documents `continuationActive` but leaves it false, so the script reads `executionNum > 0` instead. An Antigravity stop the user cancelled or an error caused is left alone.
+- **Simulators and emulators**: Stop also checks for a successful `device_open` result from this thread whose bound launcher still exists. It adds any candidates to the same continuation as the PR check. The agent confirms that each candidate is still open and booted using `device_list`, then calls `device_close` with `shutdown: true` and both IDs for each simulator it no longer needs. A simulator in use or needed for a specific next step can stay running. This covers T3 Device panel opens made by the agent.
 - **Guard**: at each turn end the script also starts `~/.agents/hooks/t3-pr-watch-guard.sh` detached, one per thread, with its pid in `~/.local/state/t3-pr-watch-guard/`. A Stop press on an idle T3 thread unwatches every PR, and no hook runs until the next message. The guard reads the thread every 30 seconds. When a PR it saw watched is still open but unwatched and no turn has run since, it sends the thread a `t3 thread send` message to re-arm the watch. An unwatch the agent makes happens inside a turn, which ends the guard. It also exits when the thread settles or archives, nothing open stays watched, or after 24 hours.
 - **UserPromptSubmit** (Claude Code, Codex): T3's Stop button on a thread that is only watching sends `watching: false` for every watched PR on it. When the next prompt arrives and an open linked PR is unwatched, the hook adds context telling the turn to re-arm `watch_pull_request` (until merged) and read the PR's checks first. Antigravity has no prompt event; the guard covers it.
 - **SessionStart**: in a thread with an open PR, it reminds the agent that a summary saying a PR is watched is not proof, and to re-check with `list_thread_pull_requests`.
@@ -38,7 +39,7 @@ Every agent gets the same three MCP servers: kanvil, github-scheduler and t3-fac
 
 ## Hindsight
 
-Hindsight shares project memory across Claude Code, Codex and Antigravity. The coding-agent package owns its MCP registrations and hook executables. Chezmoi includes those hooks alongside the PR watcher when the executables exist. T3 gives Antigravity a private configuration directory. On apply, `run_after_sync-agy-memory.py` copies the installed Hindsight hook group into profiles linked to the personal Gemini instructions. Other hook groups and MCP credentials stay under their existing owners. Run chezmoi apply after T3 creates a new Antigravity profile. The global agent instructions route reusable corrections into the shared skills collection.
+Hindsight shares project memory across Claude Code, Codex and Antigravity. The coding-agent package owns its MCP registrations and hook executables. Chezmoi includes those hooks alongside the T3 turn hook when the executables exist. T3 gives Antigravity a private configuration directory. On apply, `run_after_sync-agy-memory.py` copies the Hindsight and T3 hook groups into profiles linked to the personal Gemini instructions. Other hook groups and MCP credentials stay under their existing owners. Run chezmoi apply after T3 creates a new Antigravity profile. The global agent instructions route reusable corrections into the shared skills collection.
 
 Keep connection details in `~/.hindsight/coding-agent.json` (0600). Use the self-hosted URL and API token, `optInOnly: true`, `gitIngest: "none"`, and disable `autoSeed` and `codebaseSurvey`, and set `autoUpdate: true`. Set `autoInject: "recall"`, `injectTimeoutMs: 1000` and `autoInjectEveryTurns: 0`. Fresh sessions recall relevant project memories. The Stop hook sends session text to the server; the configured hosted model processes text for extraction and consolidation.
 

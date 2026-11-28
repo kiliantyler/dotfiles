@@ -1,8 +1,9 @@
-"""The T3 PR watch hook answers each agent's hook events in that agent's own format."""
+"""The shared T3 turn hooks answer each agent in its own format."""
 from pathlib import Path
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -31,19 +32,35 @@ class T3PrWatchTests(unittest.TestCase):
         self.path = f'{bin_dir}:{os.environ["PATH"]}'
         self.addCleanup(self.stop_guard)
 
+    def opened_device(self, tool_name='t3-code.device_open', *, thread='thread-1', physical=False, live=True):
+        state = self.dir / '.t3/userdata'
+        launcher = state / 'device/targets/t3-fixture/agent-device'
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        if live:
+            launcher.touch()
+        result = {'device': {'id': 'device-1', 'hostId': 'local', 'booted': True, 'physical': physical},
+                  'agentDevice': {'command': str(launcher)}}
+        if tool_name.startswith('mcp__'):
+            result = {'structuredContent': result}
+        with sqlite3.connect(state / 'statev2.sqlite') as db:
+            db.execute('CREATE TABLE orchestration_v2_projection_turn_items '
+                       '(thread_id, type, status, payload_json)')
+            db.execute('INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?)',
+                       (thread, 'dynamic_tool', 'completed', json.dumps({'toolName': tool_name, 'output': result})))
+
     def stop_guard(self):
         # A Stop starts a detached guard that polls the thread; end it with the test.
         pidfile = self.dir / 't3-pr-watch-guard/thread-1.pid'
         if pidfile.exists():
             subprocess.run(['kill', pidfile.read_text().strip()], capture_output=True)
 
-    def hook(self, payload, prs):
+    def hook(self, payload, prs, *, thread_id='thread-1'):
         (self.dir / 'thread.json').write_text(json.dumps(
             {'thread': {'latestRunId': 'r1', 'settled': True, 'pullRequests': prs}}))
         out = subprocess.run([str(self.dir / 't3-pr-watch.sh')], input=json.dumps(payload), text=True,
                              capture_output=True, check=True,
                              env={'PATH': self.path, 'HOME': str(self.dir), 'XDG_STATE_HOME': str(self.dir),
-                                  'T3CODE_THREAD_ID': 'thread-1', 'T3CODE_CLI_PATH': str(self.t3)}).stdout
+                                  'T3CODE_THREAD_ID': thread_id, 'T3CODE_CLI_PATH': str(self.t3)}).stdout
         return json.loads(out) if out.strip() else None
 
     def test_stop_with_an_unwatched_pr_keeps_the_turn_going(self):
@@ -66,6 +83,44 @@ class T3PrWatchTests(unittest.TestCase):
         for name, (payload, prs) in cases.items():
             with self.subTest(name):
                 self.assertIsNone(self.hook(payload, prs))
+
+    def test_stop_asks_about_a_simulator_even_without_a_pull_request(self):
+        self.opened_device('mcp__t3-code__device_open')
+        out = self.hook({'hook_event_name': 'Stop'}, [])
+        self.assertEqual(out['decision'], 'block')
+        self.assertIn('device_list', out['reason'])
+        self.assertIn('"deviceId":"device-1"', out['reason'])
+        self.assertIn('device_close', out['reason'])
+        self.assertIn('shutdown: true', out['reason'])
+
+    def test_stop_combines_both_checks_in_one_continuation(self):
+        self.opened_device()
+        out = self.hook({'hookEventName': 'Stop'}, OPEN_UNWATCHED)
+        self.assertEqual(out['decision'], 'continue')
+        self.assertIn('https://github.com/o/r/pull/1', out['reason'])
+        self.assertIn('device_close', out['reason'])
+        self.assertIsNone(self.hook({'hookEventName': 'Stop', 'executionNum': 1}, OPEN_UNWATCHED))
+
+    def test_stop_resolves_codex_hook_session_to_its_t3_thread(self):
+        self.opened_device()
+        with sqlite3.connect(self.dir / '.t3/userdata/statev2.sqlite') as db:
+            db.execute('CREATE TABLE orchestration_v2_projection_provider_threads (thread_id, payload_json)')
+            db.execute('INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)',
+                       ('thread-1', json.dumps({'nativeThreadRef': {'nativeId': 'codex-session'}})))
+        out = self.hook({'hook_event_name': 'Stop', 'session_id': 'codex-session'}, [], thread_id='')
+        self.assertIn('device_close', out['reason'])
+
+    def test_stop_skips_other_threads_devices(self):
+        self.opened_device(thread='thread-2')
+        self.assertIsNone(self.hook({'hook_event_name': 'Stop'}, []))
+
+    def test_stop_skips_physical_devices(self):
+        self.opened_device(physical=True)
+        self.assertIsNone(self.hook({'hook_event_name': 'Stop'}, []))
+
+    def test_stop_skips_retired_device_sessions(self):
+        self.opened_device(live=False)
+        self.assertIsNone(self.hook({'hook_event_name': 'Stop'}, []))
 
     def test_prompt_submit_adds_context(self):
         out = self.hook({'hook_event_name': 'UserPromptSubmit'}, OPEN_UNWATCHED)
