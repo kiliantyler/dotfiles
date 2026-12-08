@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# T3 PR watch guard. A Stop press on an idle T3 thread sends watching:false for every PR it watches
-# (client-runtime commands.ts), and no hook runs until the next message, so the PR sits unwatched.
+# T3 PR watch guard. Stopping an idle T3 thread (the Stop button, or t3-factory's stalled-monitor reaper after
+# 30 idle minutes) sends watching:false for every PR it watches, and no hook runs until the next message.
 # `start THREAD` (from t3-pr-watch.sh at each turn end) replaces the thread's guard with a new `run`.
 # The run polls the thread: when a PR it saw watched is still open but unwatched and no turn has run
 # since, it messages the thread to re-arm it. An unwatch the agent makes happens inside a turn, which
@@ -69,7 +69,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     | "#\(.number) (\(.url))"] | join(", ")' <<<"$s")
   if [ -n "$dropped" ]; then
     # Retried on failure: the next poll sees the same drop until a send starts a run.
-    "$t3" thread send "$thread" "T3 PR watch guard: T3 stopped watching $dropped while this thread was idle (a Stop press on an idle thread unwatches every PR); this thread did not unwatch it. Call watch_pull_request (until: merged), read the head's checks and reviews with pull_request_read, and continue the work that was waiting on it." >/dev/null 2>&1 &&
+    "$t3" thread send "$thread" "T3 PR watch guard: T3 stopped watching $dropped while this thread was idle (a stop on an idle thread, from the Stop button or t3-factory's stalled-monitor reaper, unwatches every PR); this thread did not unwatch it. Call watch_pull_request (until: merged), read the head's checks and reviews with pull_request_read, and continue the work that was waiting on it." >/dev/null 2>&1 &&
       finish "re-arm sent for $dropped"
     log "send failed for $dropped"
     continue
