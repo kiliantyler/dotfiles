@@ -22,15 +22,21 @@ class T3PrWatchTests(unittest.TestCase):
             shutil.copy(HOOKS / f'executable_{name}', self.dir / name)
             (self.dir / name).chmod(0o755)
         # Stand-ins for the T3 CLI (serves the thread from thread.json) and gh (every PR still open).
+        # A thread-N.json file, when present, answers the Nth show; sends are appended to sent.txt.
         self.t3 = self.dir / 't3'
-        self.t3.write_text(f'#!/bin/sh\n[ "$2" = show ] && cat {self.dir}/thread.json\n')
+        self.t3.write_text(f'#!/bin/sh\ncd {self.dir}\n'
+                           'if [ "$2" = send ]; then echo "$4" >> sent.txt; exit 0; fi\n'
+                           'n=$(($(cat shows 2>/dev/null || echo 0) + 1)); echo $n > shows\n'
+                           '[ -f thread-$n.json ] && cat thread-$n.json || cat thread.json\n')
         self.t3.chmod(0o755)
         bin_dir = self.dir / 'bin'
         bin_dir.mkdir()
         (bin_dir / 'gh').write_text('#!/bin/sh\necho OPEN\n')
         (bin_dir / 'gh').chmod(0o755)
+        # launchd stand-in: records each call instead of loading a real job.
+        (bin_dir / 'launchctl').write_text(f'#!/bin/sh\necho "$*" >> {self.dir}/launchctl.txt\n')
+        (bin_dir / 'launchctl').chmod(0o755)
         self.path = f'{bin_dir}:{os.environ["PATH"]}'
-        self.addCleanup(self.stop_guard)
 
     def opened_device(self, tool_name='t3-code.device_open', *, thread='thread-1', physical=False, live=True):
         state = self.dir / '.t3/userdata'
@@ -48,19 +54,16 @@ class T3PrWatchTests(unittest.TestCase):
             db.execute('INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?)',
                        (thread, 'dynamic_tool', 'completed', json.dumps({'toolName': tool_name, 'output': result})))
 
-    def stop_guard(self):
-        # A Stop starts a detached guard that polls the thread; end it with the test.
-        pidfile = self.dir / 't3-pr-watch-guard/thread-1.pid'
-        if pidfile.exists():
-            subprocess.run(['kill', pidfile.read_text().strip()], capture_output=True)
+    def env(self, **extra):
+        return {'PATH': self.path, 'HOME': str(self.dir), 'XDG_STATE_HOME': str(self.dir),
+                'T3CODE_CLI_PATH': str(self.t3), **extra}
 
     def hook(self, payload, prs, *, thread_id='thread-1'):
         (self.dir / 'thread.json').write_text(json.dumps(
             {'thread': {'latestRunId': 'r1', 'settled': True, 'pullRequests': prs}}))
         out = subprocess.run([str(self.dir / 't3-pr-watch.sh')], input=json.dumps(payload), text=True,
                              capture_output=True, check=True,
-                             env={'PATH': self.path, 'HOME': str(self.dir), 'XDG_STATE_HOME': str(self.dir),
-                                  'T3CODE_THREAD_ID': thread_id, 'T3CODE_CLI_PATH': str(self.t3)}).stdout
+                             env=self.env(T3CODE_THREAD_ID=thread_id)).stdout
         return json.loads(out) if out.strip() else None
 
     def test_stop_with_an_unwatched_pr_keeps_the_turn_going(self):
@@ -133,6 +136,27 @@ class T3PrWatchTests(unittest.TestCase):
         agy = self.hook({'hookEventName': 'SessionStart'}, OPEN_WATCHED)
         self.assertIn('list_thread_pull_requests', agy['injectSteps'][0]['systemMessage']['systemMessage'])
         self.assertIsNone(self.hook({'hook_event_name': 'SessionStart'}, []))
+
+    def test_stop_starts_the_guard_from_launchd_without_the_claude_session_marker(self):
+        # T3 SIGKILLs a stopped Claude session's descendants and anything carrying T3CODE_CLAUDE_CLI.
+        subprocess.run([str(self.dir / 't3-pr-watch.sh')], input=json.dumps({'hook_event_name': 'Stop'}),
+                       text=True, capture_output=True, check=True,
+                       env=self.env(T3CODE_THREAD_ID='thread-1', T3CODE_CLAUDE_CLI='session-marker'))
+        calls = (self.dir / 'launchctl.txt').read_text()
+        plist_path = self.dir / 't3-pr-watch-guard/thread-1.plist'
+        self.assertIn(f'bootstrap gui/{os.getuid()} {plist_path}', calls)
+        plist = json.loads(subprocess.run(['plutil', '-convert', 'json', '-o', '-', str(plist_path)],
+                                          capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(plist['ProgramArguments'][1:], ['run', 'thread-1'])
+        self.assertNotIn('T3CODE_CLAUDE_CLI', plist['EnvironmentVariables'])
+
+    def test_guard_rearms_a_watch_dropped_while_idle(self):
+        thread = {'latestRunId': 'r1', 'pullRequests': OPEN_WATCHED}
+        (self.dir / 'thread-1.json').write_text(json.dumps({'thread': thread}))
+        (self.dir / 'thread.json').write_text(json.dumps({'thread': {**thread, 'pullRequests': OPEN_UNWATCHED}}))
+        subprocess.run([str(self.dir / 't3-pr-watch-guard.sh'), 'run', 'thread-1'], capture_output=True,
+                       check=True, timeout=30, env=self.env(T3_PR_WATCH_GUARD_INTERVAL='0'))
+        self.assertIn('watch_pull_request', (self.dir / 'sent.txt').read_text())
 
 
 if __name__ == '__main__':
