@@ -28,13 +28,26 @@ After the first `chezmoi apply`, load it for the current session with `launchctl
 
 ## Memory guard
 
-`run_onchange_after_fseventsd-watchdog.sh.tmpl` installs a memory watchdog in the root-owned `/Library/LaunchDaemons/local.fseventsd-watchdog.plist`. The Python standard-library script lives in `.chezmoitemplates/fseventsd-watchdog.py` and is embedded in the plist. It runs with Apple's `/usr/bin/python3`; edits to user-writable source do not change the running root process until the installer is applied with administrator access.
+`run_onchange_after_fseventsd-watchdog.sh.tmpl` installs a memory and resource watchdog in the root-owned `/Library/LaunchDaemons/local.fseventsd-watchdog.plist`. The Python standard-library script lives in `.chezmoitemplates/fseventsd-watchdog.py` and is embedded in the plist. It runs with Apple's `/usr/bin/python3` (through `/Applications/FSEvents Watchdog.app/Contents/MacOS/Launcher` when that signed wrapper is present so Login Items keeps its name and icon); edits to user-writable source do not change the running root process until the installer is applied with administrator access.
 
-Every 60 seconds it reads the current system daemon's total physical footprint with `vmmap`, which accounts for swapped allocations that RSS misses. Two consecutive readings at or above 2 GiB trigger SIGTERM after verifying launchd's current PID, root ownership and the executable path. launchd starts the replacement daemon. Recovery requests are at least 600 seconds apart, and the watchdog never signals the same PID twice or escalates to SIGKILL. Failed measurements reset the consecutive-reading count and cannot trigger recovery. Actions, observed replacements and errors go to `/var/log/fseventsd-watchdog.log`.
+Every 60 seconds it reads total physical footprint with `vmmap` (30-second timeout), which accounts for swapped allocations that RSS misses, for both `system/com.apple.fseventsd` and (when installed) `system/com.backblaze.bzserv`. Two consecutive readings at or above 2 GiB trigger SIGTERM after verifying launchd's current PID, root ownership, and the executable path. launchd starts the replacement daemon. Recovery requests are at least 600 seconds apart per daemon, and the watchdog never signals the same PID twice or escalates to SIGKILL. Failed measurements reset the consecutive-reading count and cannot trigger recovery. Actions, observed replacements, and errors go to `/var/log/fseventsd-watchdog.log`.
 
 The same loop also checks every iOS Simulator `logd`, found by its `.simruntime/…/usr/libexec/logd` path. A simulator's `logd` can outlive its shut-down device and leak; one reached 78 GB in seven hours and pushed the Mac into swap. Two consecutive readings at or above 2 GiB send SIGTERM after rechecking that the PID still belongs to the same user and executable. `launchd_sim` restarts `logd` if its device is still booted. A process that exits between listing and measurement is skipped, and a failed listing resets every simulator count. `vmmap` needs root here: as a normal user it takes about 45 seconds on a simulator process.
 
+When `/etc/mac-alerts.env` (untracked, `0600`) sets `COWTAIL_URL` and `COWTAIL_TOKEN`, the same loop posts a Cowtail alert after two consecutive checks with less than 100 GiB free on `/System/Volumes/Data` or 6 GiB or more swap used, with a 6-hour cooldown per alert kind.
+
 This replaces the earlier warning-only watchdog, so recovery does not depend on a retained event-table warning. It is automatic recovery from excessive memory use, not a patch to Apple's daemon. Run its policy and measurement tests with `python3 -m unittest discover -s tests -p 'test_fseventsd_watchdog.py'`.
+
+## Nightly Mac maintenance
+
+`~/.local/bin/mac-maintenance` (`private_dot_local/bin/executable_mac-maintenance`) runs nightly at 4:30 AM via `~/Library/LaunchAgents/dev.kilian.mac-maintenance.plist` (through `/Applications/Mac Maintenance.app/Contents/MacOS/Launcher` when installed). It performs bounded, activity-checked cleanup:
+
+- Deletes inactive `Shutdown` ticket/CI-named simulators older than 3 days and erases (`xcrun simctl erase`) inactive `Shutdown` reusable simulators over 2 GiB so iOS 27 `PRBPosterExtensionDataStore` caches do not accumulate while device names, UDIDs, and runtimes remain intact.
+- Clears stale inactive `/private/tmp/claude-<uid>/*`, `/private/tmp/{talaria,xenon}-*`, and user temp caches older than 3 days, inactive `DerivedData` older than 7 days, old `~/.t3/scratch` directories older than 14 days, and runs `pnpm`/`npm`/`uv` cache pruning.
+- Removes clean, pushed, idle Git worktrees older than 7 days under `/Volumes/Worktrees` and `~/.t3/worktrees` via normal `git worktree remove`, skipping dirty, unpushed, active, or `.env`/`.ipa`/`.xcarchive`-bearing checkouts.
+- When `/System/Volumes/Data` falls below 150 GiB free, releases local Time Machine snapshots only after verifying `tmutil status` reports idle and a newer remote backup is readable on the mounted backup volume; alerts Cowtail via `~/.config/mac-alerts.env` if free disk stays below 100 GiB.
+
+Run `mac-maintenance --dry-run` to preview candidates, and run its tests with `python3 -m unittest discover -s tests -p 'test_mac_maintenance.py'`.
 
 ## Upgrading
 

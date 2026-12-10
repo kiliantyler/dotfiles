@@ -1,32 +1,44 @@
-"""Recover fseventsd and iOS simulator logd processes after sustained excessive memory use."""
+"""Recover fseventsd, bzserv, and iOS simulator logd processes after sustained excessive memory use, and alert on low disk or high swap."""
 import datetime
+import json
 import math
 import os
 import re
 import signal
 import subprocess
 import time
+import urllib.error
+import urllib.request
 
 DAEMON = '/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd'
+BZSERV_DAEMON = '/Applications/Backblaze.app/Contents/MacOS/bzserv'
 LIMIT_BYTES = 2 * 1024**3
 INTERVAL_SECONDS = 60
 COOLDOWN_SECONDS = 600
+COMMAND_TIMEOUT_SECONDS = 30
+DISK_VOLUME = '/System/Volumes/Data'
+DISK_MIN_FREE_BYTES = 100 * 1024**3
+SWAP_MAX_USED_BYTES = 6 * 1024**3
+ALERT_COOLDOWN_SECONDS = 6 * 3600
+ALERTS_ENV_PATH = '/etc/mac-alerts.env'
 # A simulator's logd can outlive its device and leak; one reached 78 GB in seven hours.
 SIMULATOR_LOGD = re.compile(r'\.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/logd$')
+SWAP_USED_RE = re.compile(r'\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?)B?')
 
 
 def output(*args):
     return subprocess.run(args, check=True, capture_output=True, text=True,
-                          timeout=15, env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
-                                           'LC_ALL': 'C'}).stdout
+                          timeout=COMMAND_TIMEOUT_SECONDS,
+                          env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
+                               'LC_ALL': 'C'}).stdout
 
 
-def current_pid():
+def current_pid(service='system/com.apple.fseventsd'):
     match = re.search(r'^\s*pid = ([0-9]+)\s*$',
-                      output('/bin/launchctl', 'print', 'system/com.apple.fseventsd'),
+                      output('/bin/launchctl', 'print', service),
                       re.MULTILINE)
     if not match or int(match[1]) <= 1:
-        raise ValueError('launchd did not report a valid fseventsd PID')
+        raise ValueError(f'launchd did not report a valid PID for {service}')
     return int(match[1])
 
 
@@ -41,6 +53,60 @@ def footprint(pid):
     if not math.isfinite(size):
         raise ValueError('vmmap reported an invalid physical footprint')
     return size
+
+
+def swap_used_bytes():
+    summary = output('/usr/sbin/sysctl', '-n', 'vm.swapusage')
+    match = SWAP_USED_RE.search(summary)
+    if not match:
+        raise ValueError('sysctl did not report swap usage')
+    size = float(match[1]) * 1024**(' KMGT'.index(match[2]) if match[2] else 0)
+    if not math.isfinite(size):
+        raise ValueError('sysctl reported invalid swap usage')
+    return size
+
+
+def disk_free_bytes(path=DISK_VOLUME):
+    stat = os.statvfs(path)
+    return stat.f_bavail * stat.f_frsize
+
+
+def load_alert_config(path=ALERTS_ENV_PATH):
+    if not os.path.isfile(path):
+        return None
+    values = {}
+    with open(path, encoding='utf-8') as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, val = line.split('=', 1)
+            values[key.strip()] = val.strip().strip('"').strip("'")
+    url = values.get('COWTAIL_URL', '').rstrip('/')
+    token = values.get('COWTAIL_TOKEN', '')
+    return (url, token) if url and token else None
+
+
+def post_cowtail_alert(url, token, title, body, dedupe_key):
+    payload = json.dumps({
+        'kind': 'alert',
+        'urgency': 'now',
+        'title': title,
+        'body': body,
+        'dedupeKey': dedupe_key,
+    }).encode('utf-8')
+    req = urllib.request.Request(
+        f'{url}/api/items',
+        data=payload,
+        method='POST',
+        headers={
+            'Authorization': f'Bearer {token}',
+            'Content-Type': 'application/json',
+            'User-Agent': 'mac-watchdog',
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as response:
+        response.read()
 
 
 def simulator_logds():
@@ -58,34 +124,70 @@ def log(message):
           message, flush=True)
 
 
-class Watchdog:
-    def __init__(self):
+class ServiceGuard:
+    def __init__(self, name, service, daemon, limit_bytes=LIMIT_BYTES,
+                 cooldown_seconds=COOLDOWN_SECONDS, optional=False):
+        self.name = name
+        self.service = service
+        self.daemon = daemon
+        self.limit_bytes = limit_bytes
+        self.cooldown_seconds = cooldown_seconds
+        self.optional = optional
         self.pid = None
         self.over_limit = 0
         self.signalled_pid = None
         self.last_signal = -math.inf
-        self.simulator_over_limit = {}
 
     def poll(self):
-        pid = current_pid()
+        try:
+            pid = current_pid(self.service)
+        except (ValueError, subprocess.SubprocessError):
+            if self.optional:
+                self.pid, self.over_limit = None, 0
+                return
+            raise
         size = footprint(pid)
         if pid != self.pid:
             if self.signalled_pid is not None and self.signalled_pid == self.pid:
-                log(f'launchd replaced fseventsd PID {self.pid} with PID {pid}')
+                log(f'launchd replaced {self.name} PID {self.pid} with PID {pid}')
             self.pid, self.over_limit = pid, 0
-        self.over_limit = self.over_limit + 1 if size >= LIMIT_BYTES else 0
+        self.over_limit = self.over_limit + 1 if size >= self.limit_bytes else 0
         if (self.over_limit < 2 or pid == self.signalled_pid or
-                time.monotonic() - self.last_signal < COOLDOWN_SECONDS):
+                time.monotonic() - self.last_signal < self.cooldown_seconds):
             return
         # Recheck launchd ownership and executable identity immediately before signalling.
         identity = output('/bin/ps', '-p', str(pid), '-o', 'uid=', '-o', 'comm=').strip().split(maxsplit=1)
-        if current_pid() != pid or identity != ['0', DAEMON]:
+        if current_pid(self.service) != pid or identity != ['0', self.daemon]:
             self.over_limit = 0
-            raise ValueError('fseventsd identity changed before recovery')
+            raise ValueError(f'{self.name} identity changed before recovery')
         os.kill(pid, signal.SIGTERM)
         self.signalled_pid, self.last_signal = pid, time.monotonic()
-        log(f'sent SIGTERM to fseventsd PID {pid}: footprint {size / 1024**3:.2f} GiB '
-            'exceeded 2 GiB on two consecutive checks')
+        log(f'sent SIGTERM to {self.name} PID {pid}: footprint {size / 1024**3:.2f} GiB '
+            f'exceeded {self.limit_bytes / 1024**3:.0f} GiB on two consecutive checks')
+
+
+class Watchdog:
+    def __init__(self, alerts_env_path=ALERTS_ENV_PATH):
+        self.fseventsd = ServiceGuard('fseventsd', 'system/com.apple.fseventsd', DAEMON)
+        self.bzserv = ServiceGuard('bzserv', 'system/com.backblaze.bzserv', BZSERV_DAEMON, optional=True)
+        self.simulator_over_limit = {}
+        self.alerts_env_path = alerts_env_path
+        self.alert_streaks = {'low-disk': 0, 'high-swap': 0}
+        self.last_alert = {'low-disk': -math.inf, 'high-swap': -math.inf}
+
+    @property
+    def over_limit(self):
+        return self.fseventsd.over_limit
+
+    @over_limit.setter
+    def over_limit(self, value):
+        self.fseventsd.over_limit = value
+
+    def poll(self):
+        self.fseventsd.poll()
+
+    def poll_bzserv(self):
+        self.bzserv.poll()
 
     def poll_simulators(self):
         counts = {}
@@ -107,22 +209,67 @@ class Watchdog:
                 'exceeded 2 GiB on two consecutive checks')
         self.simulator_over_limit = counts
 
+    def _maybe_alert(self, kind, triggered, title, body):
+        if not triggered:
+            self.alert_streaks[kind] = 0
+            return
+        self.alert_streaks[kind] += 1
+        now = time.monotonic()
+        if self.alert_streaks[kind] < 2 or now - self.last_alert[kind] < ALERT_COOLDOWN_SECONDS:
+            return
+        config = load_alert_config(self.alerts_env_path)
+        if not config:
+            return
+        url, token = config
+        day = datetime.datetime.now().astimezone().date().isoformat()
+        try:
+            post_cowtail_alert(url, token, title, body, f'mac-watchdog:{kind}:{day}')
+            self.last_alert[kind] = now
+            log(f'sent Cowtail alert ({kind}): {title}')
+        except (OSError, urllib.error.URLError) as error:
+            log(f'Cowtail alert failed ({kind}): {error}')
+
+    def poll_resources(self):
+        free_bytes = disk_free_bytes()
+        self._maybe_alert(
+            'low-disk',
+            free_bytes < DISK_MIN_FREE_BYTES,
+            f'Mac low disk: {free_bytes / 1024**3:.1f} GiB free',
+            f'{DISK_VOLUME} has {free_bytes / 1024**3:.1f} GiB available (threshold: {DISK_MIN_FREE_BYTES / 1024**3:.0f} GiB).',
+        )
+        swap_bytes = swap_used_bytes()
+        self._maybe_alert(
+            'high-swap',
+            swap_bytes >= SWAP_MAX_USED_BYTES,
+            f'Mac high swap: {swap_bytes / 1024**3:.1f} GiB used',
+            f'macOS swap usage reached {swap_bytes / 1024**3:.1f} GiB (threshold: {SWAP_MAX_USED_BYTES / 1024**3:.0f} GiB).',
+        )
+
 
 def main():
     watchdog = Watchdog()
-    log('watching fseventsd and simulator logd every 60 seconds; 2 GiB limit, two checks, '
-        '600-second fseventsd cooldown')
+    log('watching fseventsd, bzserv, simulator logd, disk, and swap every 60 seconds; '
+        '2 GiB memory limit, two checks, 600-second cooldown')
     while True:
         try:
             watchdog.poll()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            watchdog.over_limit = 0
+            watchdog.fseventsd.over_limit = 0
             log(f'fseventsd check failed; no recovery requested: {error}')
+        try:
+            watchdog.poll_bzserv()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            watchdog.bzserv.over_limit = 0
+            log(f'bzserv check failed; no recovery requested: {error}')
         try:
             watchdog.poll_simulators()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             watchdog.simulator_over_limit = {}
             log(f'simulator logd check failed; no recovery requested: {error}')
+        try:
+            watchdog.poll_resources()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            log(f'resource check failed: {error}')
         time.sleep(INTERVAL_SECONDS)
 
 

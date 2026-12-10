@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Scheduled Mac maintenance: simulator hygiene, temp/cache cleanup, idle worktree pruning, and low-disk alerts."""
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DISK_VOLUME = '/System/Volumes/Data'
+SIM_TICKET_RE = re.compile(r'^(Talaria (?:TAL-|CI |tabletop visual TAL-)|GTA-?\d+|Cowtail[- ]COW-)')
+SIM_TICKET_MAX_AGE_SECONDS = 3 * 86400
+SIM_ERASE_MIN_BYTES = 2 * 1024**3
+TMP_MAX_AGE_SECONDS = 3 * 86400
+DERIVED_DATA_MAX_AGE_SECONDS = 7 * 86400
+SCRATCH_MAX_AGE_SECONDS = 14 * 86400
+WORKTREE_MAX_AGE_SECONDS = 7 * 86400
+SNAPSHOT_TRIGGER_FREE_BYTES = 150 * 1024**3
+LOW_DISK_ALERT_BYTES = 100 * 1024**3
+TM_SNAPSHOT_RE = re.compile(r'com\.apple\.TimeMachine\.(\d{4}-\d{2}-\d{2}-\d{6})\.local')
+APFS_SNAP_UUID_RE = re.compile(
+    r'\+--\s+([0-9A-F-]{36})\s*\n\|\s+Name:\s+(com\.apple\.TimeMachine\.\d{4}-\d{2}-\d{2}-\d{6}\.local)'
+)
+BACKUP_DIR_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}-\d{6})\.previous$')
+
+
+def log(message):
+    print(datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
+          message, flush=True)
+
+
+def run_cmd(args, timeout=60, check=False):
+    return subprocess.run(args, check=check, capture_output=True, text=True, timeout=timeout)
+
+
+def ancestor_pids():
+    anc = set()
+    cur = os.getpid()
+    while cur > 1:
+        anc.add(str(cur))
+        proc = run_cmd(['/bin/ps', '-p', str(cur), '-o', 'ppid='], timeout=10)
+        if proc.returncode != 0:
+            break
+        try:
+            nxt = int(proc.stdout.strip())
+        except ValueError:
+            break
+        if nxt == cur:
+            break
+        cur = nxt
+    return anc
+
+
+def other_process_args():
+    anc = ancestor_pids()
+    proc = run_cmd(['/bin/ps', '-axo', 'pid=,args='], timeout=15)
+    if proc.returncode != 0:
+        return ''
+    lines = []
+    for raw in proc.stdout.splitlines():
+        parts = raw.strip().split(None, 1)
+        if len(parts) == 2 and parts[0] not in anc:
+            lines.append(parts[1])
+    return '\n'.join(lines)
+
+
+def current_user_open_files():
+    proc = run_cmd(['/usr/sbin/lsof', '-nP', '-a', '-u', str(os.getuid())], timeout=30)
+    return proc.stdout if proc.returncode in (0, 1) else None
+
+
+def is_open_path(open_files, target):
+    if open_files is None:
+        return True
+    real = os.path.realpath(target)
+    return str(target) in open_files or real in open_files
+
+
+def dir_size_bytes(path):
+    proc = run_cmd(['/usr/bin/du', '-x', '-k', '-s', str(path)], timeout=60)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return 0
+    return int(proc.stdout.split()[0]) * 1024
+
+
+def active_t3_and_factory_text(home):
+    chunks = []
+    t3_db = home / '.t3/userdata/statev2.sqlite'
+    if t3_db.is_file():
+        try:
+            con = sqlite3.connect(f'file:{t3_db}?mode=ro', uri=True, timeout=5)
+            for row in con.execute(
+                "SELECT thread_id, title, payload_json FROM orchestration_v2_projection_threads "
+                "WHERE deleted_at IS NULL AND archived_at IS NULL"
+            ):
+                chunks.append(' '.join(str(x) for x in row if x))
+            con.close()
+        except sqlite3.Error:
+            return None
+    fac_db = home / '.local/share/t3-factory/kanvil/state.sqlite'
+    if fac_db.is_file():
+        try:
+            con = sqlite3.connect(f'file:{fac_db}?mode=ro', uri=True, timeout=5)
+            for row in con.execute(
+                "SELECT id, data FROM jobs WHERE state NOT IN ('complete', 'dismissed')"
+            ):
+                chunks.append(' '.join(str(x) for x in row if x))
+            con.close()
+        except sqlite3.Error:
+            return None
+    return '\n'.join(chunks)
+
+
+def active_factory_paths(home):
+    paths = set()
+    fac_db = home / '.local/share/t3-factory/kanvil/state.sqlite'
+    if not fac_db.is_file():
+        return paths
+    try:
+        con = sqlite3.connect(f'file:{fac_db}?mode=ro', uri=True, timeout=5)
+        for (raw,) in con.execute(
+            "SELECT data FROM jobs WHERE state NOT IN ('complete', 'dismissed')"
+        ):
+            data = json.loads(raw)
+            for key in ('worktreePath', 'cwd'):
+                if data.get(key):
+                    paths.add(os.path.realpath(data[key]))
+        con.close()
+    except (sqlite3.Error, json.JSONDecodeError):
+        return None
+    return paths
+
+
+def clean_simulators(home, now, other_ps, open_files, active_text, dry_run=False):
+    """Delete stale ticket/CI Shutdown simulators and erase bloated reusable Shutdown simulators."""
+    actions = []
+    if open_files is None or active_text is None:
+        log('simulators: skipped because activity inventory is unavailable')
+        return actions
+    proc = run_cmd(['/usr/bin/xcrun', 'simctl', 'list', 'devices', '--json'], timeout=30)
+    if proc.returncode != 0:
+        return actions
+    data = json.loads(proc.stdout)
+    devices_root = home / 'Library/Developer/CoreSimulator/Devices'
+    for runtime, devs in data.get('devices', {}).items():
+        for dev in devs:
+            udid = dev.get('udid', '')
+            name = dev.get('name', '')
+            if dev.get('state') != 'Shutdown' or not udid:
+                continue
+            dev_dir = devices_root / udid
+            if not dev_dir.is_dir():
+                continue
+            if udid in other_ps or udid in open_files or udid in active_text:
+                continue
+            age = now - dev_dir.stat().st_mtime
+            if SIM_TICKET_RE.match(name) and age >= SIM_TICKET_MAX_AGE_SECONDS:
+                if not dry_run:
+                    res = run_cmd(['/usr/bin/xcrun', 'simctl', 'delete', udid], timeout=60)
+                    if res.returncode != 0:
+                        log(f'simctl delete failed for {name} ({udid}): {res.stderr.strip()}')
+                        continue
+                actions.append(('sim_delete', udid, name))
+                continue
+            size = dir_size_bytes(dev_dir)
+            if size >= SIM_ERASE_MIN_BYTES:
+                if not dry_run:
+                    res = run_cmd(['/usr/bin/xcrun', 'simctl', 'erase', udid], timeout=60)
+                    if res.returncode != 0:
+                        log(f'simctl erase failed for {name} ({udid}): {res.stderr.strip()}')
+                        continue
+                actions.append(('sim_erase', udid, name, round(size / 1024**3, 2)))
+    return actions
+
+
+def _remove_stale_dir(path, now, max_age, open_files, other_ps, dry_run):
+    if not path.exists() or path.is_symlink():
+        return False
+    if now - path.stat().st_mtime < max_age:
+        return False
+    if is_open_path(open_files, path) or str(path) in other_ps or os.path.realpath(path) in other_ps:
+        return False
+    if not dry_run:
+        shutil.rmtree(path, ignore_errors=True)
+    return True
+
+
+def clean_temp_and_caches(home, now, other_ps, open_files, dry_run=False, include_system_tmp=True):
+    removed = []
+    if open_files is None:
+        log('temp/caches: skipped because lsof is unavailable')
+        return removed
+
+    if include_system_tmp:
+        # /private/tmp agent and review dumps
+        claude_tmp = Path(f'/private/tmp/claude-{os.getuid()}')
+        if claude_tmp.is_dir():
+            for child in claude_tmp.iterdir():
+                if _remove_stale_dir(child, now, TMP_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
+                    removed.append(str(child))
+        for pattern in ('talaria-*', 'xenon-*'):
+            for child in Path('/private/tmp').glob(pattern):
+                if _remove_stale_dir(child, now, TMP_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
+                    removed.append(str(child))
+
+        # User $TMPDIR caches
+        tmp_proc = run_cmd(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], timeout=10)
+        if tmp_proc.returncode == 0 and tmp_proc.stdout.strip():
+            user_tmp = Path(tmp_proc.stdout.strip())
+            for pattern in ('node-compile-cache', 'talaria-agent-*', 'upstream-review-*'):
+                for child in user_tmp.glob(pattern):
+                    if _remove_stale_dir(child, now, TMP_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
+                        removed.append(str(child))
+
+    # Inactive Xcode DerivedData folders
+    dd_root = home / 'Library/Developer/Xcode/DerivedData'
+    active_xcode = 'xcodebuild' in other_ps or 'SWBBuildService' in other_ps
+    if dd_root.is_dir() and not active_xcode:
+        for child in dd_root.iterdir():
+            if _remove_stale_dir(child, now, DERIVED_DATA_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
+                removed.append(str(child))
+
+    # Old ~/.t3/scratch directories (never today's)
+    today_prefix = datetime.datetime.fromtimestamp(now).astimezone().strftime('%Y-%m-%d-')
+    scratch_root = home / '.t3/scratch'
+    if scratch_root.is_dir():
+        for child in scratch_root.iterdir():
+            if child.name.startswith(today_prefix):
+                continue
+            if _remove_stale_dir(child, now, SCRATCH_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
+                removed.append(str(child))
+
+    # Package manager caches (skip on dry-run)
+    if not dry_run:
+        for cmd in (['pnpm', 'store', 'prune'], ['npm', 'cache', 'clean', '--force'], ['uv', 'cache', 'clean']):
+            if shutil.which(cmd[0]):
+                run_cmd(cmd, timeout=180)
+    return removed
+
+
+def _has_unsafe_worktree_contents(wt):
+    nested = run_cmd(['/usr/bin/find', '-P', str(wt), '-xdev', '-name', '.git', '-print', '-prune'], timeout=60)
+    if nested.returncode != 0:
+        return True
+    root_git = str(wt / '.git')
+    for marker in nested.stdout.splitlines():
+        if marker == root_git:
+            continue
+        rel = '/' + os.path.relpath(marker, wt)
+        if '/SourcePackages/checkouts/' not in rel and '/.build/checkouts/' not in rel:
+            return True
+        repo_dir = os.path.dirname(marker)
+        nst = run_cmd(['/usr/bin/git', '-C', repo_dir, 'status', '--porcelain'], timeout=15)
+        nrem = run_cmd(['/usr/bin/git', '-C', repo_dir, 'remote', '-v'], timeout=15)
+        if nst.returncode != 0 or nst.stdout.strip() or not nrem.stdout.strip():
+            return True
+    for root, dirs, files in os.walk(wt):
+        rel = os.path.relpath(root, wt)
+        is_dep = any(seg in ('node_modules', '.build', '.pnpm', '.venv', '.codex-tmp') for seg in rel.split(os.sep))
+        if any(d.endswith('.xcarchive') for d in dirs):
+            return True
+        for name in files:
+            if name.endswith('.ipa') or (not is_dep and name in ('.env', '.env.local')):
+                return True
+    return False
+
+
+def clean_idle_worktrees(home, now, other_ps, open_files, dry_run=False, roots=None):
+    """Remove clean, pushed, idle worktrees older than WORKTREE_MAX_AGE_SECONDS via git worktree remove."""
+    removed = []
+    fac_paths = active_factory_paths(home)
+    if open_files is None or fac_paths is None:
+        log('worktrees: skipped because activity inventory is unavailable')
+        return removed
+    if roots is None:
+        roots = [Path('/Volumes/Worktrees'), home / '.t3/worktrees']
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for proj in root.iterdir():
+            if proj.name.startswith('.') or not proj.is_dir():
+                continue
+            for wt in proj.iterdir():
+                if not wt.is_dir() or not (wt / '.git').exists():
+                    continue
+                if now - wt.stat().st_mtime < WORKTREE_MAX_AGE_SECONDS:
+                    continue
+                rp = os.path.realpath(wt)
+                if rp in fac_paths or is_open_path(open_files, wt) or str(wt) in other_ps or rp in other_ps:
+                    continue
+                st = run_cmd(['/usr/bin/git', '-C', str(wt), 'status', '--porcelain'], timeout=20)
+                if st.returncode != 0 or st.stdout.strip():
+                    continue
+                head_p = run_cmd(['/usr/bin/git', '-C', str(wt), 'rev-parse', 'HEAD'], timeout=15)
+                if head_p.returncode != 0:
+                    continue
+                head = head_p.stdout.strip()
+                rem_p = run_cmd(['/usr/bin/git', '-C', str(wt), 'branch', '-r', '--contains', head], timeout=15)
+                if rem_p.returncode != 0 or not rem_p.stdout.strip():
+                    continue
+                if _has_unsafe_worktree_contents(wt):
+                    continue
+                common_p = run_cmd(['/usr/bin/git', '-C', str(wt), 'rev-parse', '--git-common-dir'], timeout=15)
+                if common_p.returncode != 0:
+                    continue
+                owner_repo = os.path.dirname(os.path.realpath(os.path.join(str(wt), common_p.stdout.strip())))
+                if not dry_run:
+                    rm_p = run_cmd(['/usr/bin/git', '-C', owner_repo, 'worktree', 'remove', str(wt)], timeout=60)
+                    if rm_p.returncode != 0 or wt.exists():
+                        log(f'worktree remove refused for {wt}: {rm_p.stderr.strip()}')
+                        continue
+                removed.append(str(wt))
+    return removed
+
+
+def _verified_remote_backup_timestamp(home):
+    status = run_cmd(['/usr/bin/tmutil', 'status'], timeout=15)
+    if status.returncode != 0 or 'Running = 0;' not in status.stdout:
+        return None
+    newest = None
+    volumes = Path('/Volumes')
+    if not volumes.is_dir():
+        return None
+    for vol in volumes.iterdir():
+        if not vol.name.startswith('Backups of ') or not vol.is_dir():
+            continue
+        try:
+            entries = list(vol.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            m = BACKUP_DIR_RE.match(entry.name)
+            if not m:
+                continue
+            probe = entry / 'Data' / str(home).lstrip('/') / '.t3/userdata/client-settings.json'
+            try:
+                if probe.is_file() and probe.read_bytes():
+                    ts = m.group(1)
+                    if newest is None or ts > newest:
+                        newest = ts
+            except OSError:
+                continue
+    return newest
+
+
+def maybe_reclaim_snapshots(home, free_bytes, dry_run=False):
+    deleted = []
+    if free_bytes >= SNAPSHOT_TRIGGER_FREE_BYTES:
+        return deleted
+    remote_ts = _verified_remote_backup_timestamp(home)
+    if not remote_ts:
+        log('snapshots: remote backup not verified readable; keeping local snapshots')
+        return deleted
+    snaps = run_cmd(['/usr/sbin/diskutil', 'apfs', 'listSnapshots', DISK_VOLUME], timeout=30)
+    if snaps.returncode != 0:
+        return deleted
+    for uuid, name in APFS_SNAP_UUID_RE.findall(snaps.stdout):
+        m = TM_SNAPSHOT_RE.match(name)
+        if not m or m.group(1) > remote_ts:
+            continue
+        if not dry_run:
+            res = run_cmd(['/usr/bin/sudo', '-n', '/usr/sbin/diskutil', 'apfs',
+                           'deleteSnapshot', DISK_VOLUME, '-uuid', uuid, '-wait'], timeout=120)
+            if res.returncode != 0:
+                log(f'snapshot delete failed for {uuid}: {res.stderr.strip()}')
+                break
+        deleted.append((uuid, name))
+    return deleted
+
+
+def load_alert_config(path):
+    if not path.is_file():
+        return None
+    values = {}
+    for raw in path.read_text(encoding='utf-8').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, val = line.split('=', 1)
+        values[key.strip()] = val.strip().strip('"').strip("'")
+    url = values.get('COWTAIL_URL', '').rstrip('/')
+    token = values.get('COWTAIL_TOKEN', '')
+    return (url, token) if url and token else None
+
+
+def maybe_alert_low_disk(home, free_bytes, dry_run=False):
+    if free_bytes >= LOW_DISK_ALERT_BYTES or dry_run:
+        return False
+    cfg = load_alert_config(home / '.config/mac-alerts.env')
+    if not cfg:
+        return False
+    url, token = cfg
+    day = datetime.datetime.now().astimezone().date().isoformat()
+    payload = json.dumps({
+        'kind': 'alert',
+        'urgency': 'now',
+        'title': f'Mac low disk after maintenance: {free_bytes / 1024**3:.1f} GiB free',
+        'body': f'{DISK_VOLUME} still has {free_bytes / 1024**3:.1f} GiB free after nightly maintenance.',
+        'dedupeKey': f'mac-maintenance:low-disk:{day}',
+    }).encode('utf-8')
+    req = urllib.request.Request(
+        f'{url}/api/items',
+        data=payload,
+        method='POST',
+        headers={
+            'Authorization': f'Bearer {token}',
+            'Content-Type': 'application/json',
+            'User-Agent': 'mac-maintenance',
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
+        return True
+    except (OSError, urllib.error.URLError) as error:
+        log(f'Cowtail alert failed: {error}')
+        return False
+
+
+def free_disk_bytes():
+    st = os.statvfs(DISK_VOLUME)
+    return st.f_bavail * st.f_frsize
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dry-run', action='store_true', help='Report candidates without modifying anything')
+    args = parser.parse_args()
+
+    home = Path.home()
+    now = time.time()
+    before = free_disk_bytes()
+    other_ps = other_process_args()
+    open_files = current_user_open_files()
+    active_text = active_t3_and_factory_text(home)
+
+    sim_actions = clean_simulators(home, now, other_ps, open_files, active_text, dry_run=args.dry_run)
+    cache_removed = clean_temp_and_caches(home, now, other_ps, open_files, dry_run=args.dry_run)
+    wt_removed = clean_idle_worktrees(home, now, other_ps, open_files, dry_run=args.dry_run)
+    mid_free = free_disk_bytes()
+    snaps = maybe_reclaim_snapshots(home, mid_free, dry_run=args.dry_run)
+    after = free_disk_bytes()
+    alerted = maybe_alert_low_disk(home, after, dry_run=args.dry_run)
+
+    summary = {
+        'dryRun': args.dry_run,
+        'freeBeforeGiB': round(before / 1024**3, 2),
+        'freeAfterGiB': round(after / 1024**3, 2),
+        'simActions': sim_actions,
+        'cachesRemoved': len(cache_removed),
+        'worktreesRemoved': wt_removed,
+        'snapshotsDeleted': snaps,
+        'lowDiskAlerted': alerted,
+    }
+    log(json.dumps(summary))
+
+
+if __name__ == '__main__':
+    main()

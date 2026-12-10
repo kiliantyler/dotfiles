@@ -21,6 +21,11 @@ cat > "$temporary/watchdog.plist" <<'PLIST'
 </dict></plist>
 PLIST
 /usr/bin/plutil -insert ProgramArguments.4 -string "$(cat "$temporary/watchdog.py")" "$temporary/watchdog.plist"
+# Preserve the signed wrapper bundle identity in Login Items when installed on this Mac.
+if [ -x "/Applications/FSEvents Watchdog.app/Contents/MacOS/Launcher" ]; then
+  /usr/bin/plutil -insert ProgramArguments.0 -string "/Applications/FSEvents Watchdog.app/Contents/MacOS/Launcher" "$temporary/watchdog.plist"
+  /usr/bin/plutil -insert AssociatedBundleIdentifiers -xml '<array><string>dev.kilian.fsevents-watchdog.background</string></array>' "$temporary/watchdog.plist"
+fi
 /usr/bin/plutil -lint "$temporary/watchdog.plist"
 target=/Library/LaunchDaemons/local.fseventsd-watchdog.plist
 sudo -n /usr/bin/install -o root -g wheel -m 644 "$temporary/watchdog.plist" "$target"

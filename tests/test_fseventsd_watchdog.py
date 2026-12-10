@@ -3,7 +3,9 @@ import importlib.util
 from pathlib import Path
 import signal
 import subprocess
+import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SIMULATOR_LOGD = ('/Library/Developer/CoreSimulator/Volumes/iOS_24A434/Library/Developer/CoreSimulator/'
@@ -18,30 +20,45 @@ spec.loader.exec_module(watchdog)
 class WatchdogTests(unittest.TestCase):
     def setUp(self):
         self.pid = 12345
+        self.bzserv_pid = 23456
+        self.bzserv_installed = True
         self.size = '2G'
         self.identity = '0 ' + watchdog.DAEMON + '\n'
+        self.bzserv_identity = '0 ' + watchdog.BZSERV_DAEMON + '\n'
+        self.swap_summary = 'total = 3072.00M  used = 1500.00M  free = 1572.00M  (encrypted)\n'
+        self.free_bytes = 250 * 1024**3
         self.now = 1000
         self.processes = {501: '0 /usr/libexec/logd'}
         self.sizes = {}
         self.run = patch.object(watchdog.subprocess, 'run', side_effect=self.command).start()
         self.kill = patch.object(watchdog.os, 'kill').start()
         patch.object(watchdog.time, 'monotonic', side_effect=lambda: self.now).start()
+        patch.object(watchdog.os, 'statvfs', side_effect=lambda _: SimpleNamespace(f_bavail=self.free_bytes // 4096, f_frsize=4096)).start()
         patch.object(watchdog, 'log').start()
         self.addCleanup(patch.stopall)
-        self.guard = watchdog.Watchdog()
+        self.guard = watchdog.Watchdog(alerts_env_path='/nonexistent/mac-alerts.env')
 
     def command(self, args, **kwargs):
         self.assertTrue(kwargs['check'])
-        self.assertEqual(kwargs['timeout'], 15)
+        self.assertEqual(kwargs['timeout'], 30)
         if args[0] == '/bin/launchctl':
-            text = f'system/com.apple.fseventsd = {{\n\tpid = {self.pid}\n}}\n'
+            service = args[2]
+            if service == 'system/com.backblaze.bzserv':
+                if not self.bzserv_installed:
+                    raise subprocess.CalledProcessError(113, args)
+                text = f'system/com.backblaze.bzserv = {{\n\tpid = {self.bzserv_pid}\n}}\n'
+            else:
+                text = f'system/com.apple.fseventsd = {{\n\tpid = {self.pid}\n}}\n'
         elif args[0] == '/usr/bin/vmmap':
             size = self.sizes.get(int(args[2]), self.size)
             text = f'Physical footprint: {size}\nPhysical footprint (peak): 99G\n'
+        elif args[0] == '/usr/sbin/sysctl':
+            text = self.swap_summary
         elif args[:2] == ('/bin/ps', '-Ao'):
             text = ''.join(f'{pid:>6} {identity}\n' for pid, identity in self.processes.items())
         elif args[0] == '/bin/ps':
-            text = self.identity
+            pid = int(args[2])
+            text = self.bzserv_identity if pid == self.bzserv_pid else self.identity
         else:
             self.fail(f'unexpected command: {args}')
         return subprocess.CompletedProcess(args, 0, stdout=text)
@@ -84,14 +101,14 @@ class WatchdogTests(unittest.TestCase):
     def test_stale_pid_or_wrong_identity_cannot_be_signalled(self):
         for identity in ['501 ' + watchdog.DAEMON, '0 /usr/bin/other-process']:
             with self.subTest(identity=identity):
-                self.guard = watchdog.Watchdog()
+                self.guard = watchdog.Watchdog(alerts_env_path='/nonexistent/mac-alerts.env')
                 self.identity = identity
                 self.guard.poll()
                 with self.assertRaisesRegex(ValueError, 'identity changed'):
                     self.guard.poll()
                 self.kill.assert_not_called()
         self.identity = '0 ' + watchdog.DAEMON
-        self.guard = watchdog.Watchdog()
+        self.guard = watchdog.Watchdog(alerts_env_path='/nonexistent/mac-alerts.env')
         self.guard.poll()
         original = self.command
         def changed_pid(args, **kwargs):
@@ -117,6 +134,17 @@ class WatchdogTests(unittest.TestCase):
                     watchdog.footprint(self.pid)
         self.kill.assert_not_called()
 
+    def test_bzserv_sustained_limit_signals_once_and_absent_is_noop(self):
+        self.sizes[self.bzserv_pid] = '25G'
+        self.guard.poll_bzserv()
+        self.kill.assert_not_called()
+        self.guard.poll_bzserv()
+        self.kill.assert_called_once_with(self.bzserv_pid, signal.SIGTERM)
+        self.bzserv_installed = False
+        self.guard.poll_bzserv()
+        self.assertEqual(self.guard.bzserv.over_limit, 0)
+        self.kill.assert_called_once()
+
     def test_simulator_logd_over_limit_twice_is_signalled(self):
         leaking, exiting, small = 4242, 4243, 4244
         self.processes.update({leaking: '501 ' + SIMULATOR_LOGD, exiting: '501 ' + SIMULATOR_LOGD,
@@ -141,11 +169,33 @@ class WatchdogTests(unittest.TestCase):
         self.guard.poll_simulators()
         self.kill.assert_not_called()
 
+    def test_resource_alerts_require_two_checks_and_respect_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / 'mac-alerts.env'
+            env_file.write_text('COWTAIL_URL=https://cowtail.example.test\nCOWTAIL_TOKEN=tok-123\n')
+            guard = watchdog.Watchdog(alerts_env_path=str(env_file))
+            self.free_bytes = 50 * 1024**3
+            self.swap_summary = 'total = 8192.00M  used = 7168.00M  free = 1024.00M  (encrypted)\n'
+            with patch.object(watchdog, 'post_cowtail_alert') as post:
+                guard.poll_resources()
+                post.assert_not_called()
+                guard.poll_resources()
+                self.assertEqual(post.call_count, 2)
+                self.assertIn('low disk', post.call_args_list[0].args[2].lower())
+                self.assertIn('high swap', post.call_args_list[1].args[2].lower())
+                self.now += 600
+                guard.poll_resources()
+                self.assertEqual(post.call_count, 2)
+                self.now += watchdog.ALERT_COOLDOWN_SECONDS
+                guard.poll_resources()
+                self.assertEqual(post.call_count, 4)
+
     def test_failed_check_breaks_consecutive_measurements(self):
         samples = iter(['2G', 'unknown', '2G'])
         def sleep(_):
             self.size = next(samples)
         self.size = next(samples)
+        self.bzserv_installed = False
         with patch.object(watchdog.time, 'sleep', side_effect=sleep):
             with self.assertRaises(StopIteration):
                 watchdog.main()

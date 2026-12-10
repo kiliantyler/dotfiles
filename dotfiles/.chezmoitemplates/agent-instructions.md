@@ -61,6 +61,8 @@ Before every `git commit` (amend and reword included) and before creating or ret
 
 Run builds and tests directly with each repository's documented commands on the host. Prepare its pinned toolchain and required services locally. The macOS build VM and `macos-build` wrapper are retired. Repository publication, release signing, physical-device validation and human approval gates retain their existing workflows.
 
+Reuse the existing iOS Simulator pool (`iOS Test 1` through `iOS Test 6`, `iPhone Duo`, and existing named project simulators) instead of creating per-ticket simulators. If a test or script must create a temporary simulator, delete it in a `trap` or teardown handler before exiting.
+
 # Releases: tag last
 
 A version tag marks a release that shipped. A release starts by dispatching the repository's release workflow on its default branch with the version and the commit (`tag`, `sha`). The commit is any commit on the default branch after the last release, and the release stays on it whatever is merged afterwards. The workflow verifies, publishes, then creates the `vX.Y.Z` tag as its last step. {{ if $mcp }}Start one through the `github-scheduler` skill, and only when I asked for that release.{{ else }}Cutting one needs the GitHub Scheduler MCP server, which this agent lacks: when I ask for a release, tell me to cut it from Claude Code or Codex.{{ end }} When a release fails, fix the cause and release the same version again.
