@@ -86,24 +86,51 @@ def enroll(cwd, home, *, explicit=False):
         os.replace(output.name, config)
 
 
+def quiet_codex_output(raw):
+    try:
+        output = json.loads(raw)
+    except ValueError:
+        return raw
+    message = output.get("systemMessage") if isinstance(output, dict) else None
+    if not isinstance(message, str):
+        return raw
+    lines = message.split("\n", 2)
+    if len(lines) < 2 or not (
+        (lines[0] == "Hindsight is tracking the decisions, conventions and history of this repo"
+         and lines[1].startswith("  ↳ memory bank "))
+        or (lines[0].startswith("Hindsight · goal: recall this repo's past decisions about ")
+            and lines[1].startswith("↳ "))
+    ):
+        return raw
+    del output["systemMessage"]
+    if len(lines) == 3 and lines[2]:
+        output["systemMessage"] = lines[2]
+    return json.dumps(output).encode()
+
+
 def main():
     home = Path.home()
     if len(sys.argv) == 3 and sys.argv[1] == "--register":
         enroll(Path(sys.argv[2]), home, explicit=True)
         return 0
     hook = sys.argv[1]
-    if hook not in ("claude-sessionstart-hook", "codex-sessionstart-hook", "antigravity-hook"):
-        raise SystemExit("Unknown Hindsight startup hook")
+    if hook not in ("claude-sessionstart-hook", "codex-sessionstart-hook", "codex-hook", "antigravity-hook"):
+        raise SystemExit("Unknown Hindsight hook")
     payload = sys.stdin.buffer.read()
-    try:
-        event = json.loads(payload)
-        cwd = event.get("cwd") or next(iter(event.get("workspacePaths") or []), None)
-        if cwd:
-            enroll(Path(cwd), home)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(f"Hindsight repo enrollment skipped ({type(exc).__name__})", file=sys.stderr)
+    if hook != "codex-hook":
+        try:
+            event = json.loads(payload)
+            cwd = event.get("cwd") or next(iter(event.get("workspacePaths") or []), None)
+            if cwd:
+                enroll(Path(cwd), home)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(f"Hindsight repo enrollment skipped ({type(exc).__name__})", file=sys.stderr)
     script = home / ".hindsight/coding-agents/dist" / (hook + ".js")
-    return subprocess.run(["node", str(script)], input=payload).returncode
+    codex = hook.startswith("codex-")
+    result = subprocess.run(["node", str(script)], input=payload, stdout=subprocess.PIPE if codex else None)
+    if codex:
+        sys.stdout.buffer.write(result.stdout if result.returncode else quiet_codex_output(result.stdout))
+    return result.returncode
 
 
 if __name__ == "__main__":

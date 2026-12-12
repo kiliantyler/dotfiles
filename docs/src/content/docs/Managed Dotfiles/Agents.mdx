@@ -47,6 +47,8 @@ Run `npx @vectorize-io/hindsight-coding-agents@latest install claude-code codex 
 
 For an existing installation, `npx -y @vectorize-io/hindsight-coding-agents@latest update` refreshes the runtime and records its npm origin. Session starts then check for updates in the background. The installer owns new hook registrations; when a release adds a hook, run install, reapply the managed settings and review the new command in Codex.
 
+Codex hides routine Hindsight tracking and recall previews. The hook still passes memory context to Codex and shows warnings and failures. When Codex requests trust for the updated prompt hook, review the `codex-hook` argument to `~/.agents/hooks/hindsight-repo`.
+
 With `~/.hindsight/auto-enroll-repositories` present, `~/.agents/hooks/hindsight-repo` registers a Git checkout on first use, then forwards the original event to Hindsight. A shared Git directory identifies linked worktrees. Distinct remote owners get distinct banks even for same-named repositories. A local-only repository uses its canonical path for its bank identity. Enrollment skips the home directory, private agent state, temporary fixtures, and ordinary folders. Use `hindsight-repo --register <repo>` from the hooks directory to enroll a known checkout elsewhere. Remove the marker to stop adding new repositories; disable an enrolled bank with the native Hindsight settings to stop its capture and recall.
 
 Use `hindsight-shared recall "question"` and `hindsight-shared save stable-topic "lesson"` for explicitly shared workflows. This on-demand command uses the same connection as the agent integrations and the Hindsight CLI installed by mise. It stores project-independent lessons in the `shared-workflows` bank. Reuse a document ID when correcting its advice.

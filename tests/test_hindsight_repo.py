@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -41,3 +42,25 @@ class RepositoryEnrollmentTest(unittest.TestCase):
             self.assertNotEqual(*stored["mapPathToBank"].values())
             self.assertEqual(stored["apiToken"], "synthetic")
             self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+
+    def test_codex_keeps_recall_and_warnings_without_routine_notices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / ".hindsight/coding-agents/dist"
+            dist.mkdir(parents=True)
+            for hook, notice, remaining in [
+                ("codex-sessionstart-hook", "Hindsight is tracking the decisions, conventions and history of this repo\n  ↳ memory bank “demo”\nCheck configuration", "Check configuration"),
+                ("codex-hook", "Hindsight · goal: recall this repo's past decisions about “example”\n↳ preview", None),
+                ("codex-hook", "Hindsight · no memory this turn", "Hindsight · no memory this turn"),
+            ]:
+                with self.subTest(notice=notice):
+                    (dist / (hook + ".js")).write_text("process.stdin.pipe(process.stdout)")
+                    context = {"additionalContext": "remember this"}
+                    output = subprocess.run(
+                        ["python3", str(SCRIPT), hook], env={**os.environ, "HOME": tmp},
+                        input=json.dumps({"systemMessage": notice, "hookSpecificOutput": context}),
+                        capture_output=True, text=True, check=True,
+                    )
+                    expected = {"hookSpecificOutput": context}
+                    if remaining:
+                        expected["systemMessage"] = remaining
+                    self.assertEqual(json.loads(output.stdout), expected)
