@@ -53,17 +53,17 @@ brew "rjyo/moshi/moshi-hook"
 brew "cocoapods"
 brew "xcodegen"
 brew "swiftformat"
-brew "swiftlint"
 brew "ldid"
 brew "ipatool"
 
-cask "1password@beta"
+# Leave shared apps installed by another macOS user under their ownership.
+{ "1password@beta" => "1Password", "discord" => "Discord", "rocket" => "Rocket" }.each do |token, app|
+  path = "/Applications/#{app}.app"
+  cask token unless File.directory?(path) && !File.owned?(path)
+end
 cask "backblaze"
 cask "codexbar"
-cask "discord"
 cask "maccy"
-cask "rewind"
-cask "rocket"
 cask "superwhisper"
 cask "tailscale-app"
 {{- end }}

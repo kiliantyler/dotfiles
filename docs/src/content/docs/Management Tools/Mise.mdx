@@ -8,6 +8,8 @@ sidebar:
 
 The personal profile uses mise to update the Hindsight CLI on this Mac. When its daily check is due, running `hindsight` through the mise shim installs the newest eligible 1.x release before starting the command. The [shared lessons helper](/managed-dotfiles/agents#hindsight) uses that CLI.
 
+Personal Macs also use the portable SwiftLint release. When `xcode-select -p` points to the standalone Command Line Tools, chezmoi sets `XCODE_DEFAULT_TOOLCHAIN_OVERRIDE` in the mise environment so SwiftLint can load SourceKit. Run `chezmoi apply` after switching developer directories.
+
 ## Shims, not activation
 
 `~/.bashrc` puts `~/.local/share/mise/shims` first on `PATH` and never runs `mise activate`. Shims resolve in `bash -c`, in login shells, and in whatever an agent spawns, with no hook into the prompt. A tool that is missing installs itself on first call because `settings.yes = true`.

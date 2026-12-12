@@ -3,13 +3,14 @@
 experimental = true
 yes = true
 status = { missing_tools = "always", show_env = false, show_tools = false }
-trusted_config_paths = ["{{ get_env(name='HOME') }}/git/"]
+trusted_config_paths = ["~/git/"]
 disable_hints = ["python_multi"]
 idiomatic_version_file_enable_tools = ["node"]
 
 [tools]
 [[- if not .isWork ]]
 "github:vectorize-io/hindsight" = { version = "1", auto_update = "24h", asset_pattern = 'hindsight-darwin-{{ arch(x64="amd64", arm64="arm64") }}', rename_exe = "hindsight" }
+swiftlint = "latest"
 [[- end ]]
 1password-cli = "latest"
 act = "latest"
@@ -56,4 +57,10 @@ ktlint = "latest"
 powershell = "7.6.6"
 ruff = "latest"
 shfmt = "latest"
+[[- end ]]
+
+[[- if and (not .isWork) (eq (output "xcode-select" "-p" | trim) "/Library/Developer/CommandLineTools") ]]
+
+[env]
+XCODE_DEFAULT_TOOLCHAIN_OVERRIDE = "/Library/Developer/CommandLineTools"
 [[- end ]]
