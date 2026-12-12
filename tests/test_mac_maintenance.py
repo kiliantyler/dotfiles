@@ -1,4 +1,5 @@
 """Safety and cleanup policy tests for mac-maintenance."""
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -217,6 +218,41 @@ class MacMaintenanceTests(unittest.TestCase):
             self.assertEqual(deleted, [('11111111-1111-1111-1111-111111111111', 'com.apple.TimeMachine.2026-12-08-120000.local')])
             self.assertTrue(any('11111111-1111-1111-1111-111111111111' in c for c in calls))
             self.assertFalse(any('22222222-2222-2222-2222-222222222222' in c for c in calls))
+
+    def test_uv_cleanup_defers_while_locked_and_resumes_when_idle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            commands = []
+
+            def run(cmd, **kwargs):
+                commands.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, str(home) + '\n', '')
+
+            with patch.object(maint.shutil, 'which', side_effect=lambda tool: tool == 'uv'), \
+                    patch.object(maint, 'run_cmd', side_effect=run):
+                with (home / '.lock').open('w') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_SH)
+                    maint.clean_temp_and_caches(home, self.now, '', '', include_system_tmp=False)
+                    self.assertNotIn(['uv', 'cache', 'clean'], commands)
+                maint.clean_temp_and_caches(home, self.now, '', '', include_system_tmp=False)
+                self.assertEqual(commands.count(['uv', 'cache', 'clean']), 1)
+
+    def test_package_timeout_does_not_abort_remaining_maintenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(cmd, **kwargs):
+                if cmd[0] == 'npm':
+                    return subprocess.CompletedProcess(cmd, 0, '', '')
+                if cmd == ['uv', 'cache', 'dir']:
+                    return subprocess.CompletedProcess(cmd, 0, tmp, '')
+                raise subprocess.TimeoutExpired(cmd, 180)
+
+            with patch.object(maint.shutil, 'which', return_value=True), \
+                    patch.object(maint, 'run_cmd', side_effect=run) as command:
+                self.assertEqual(maint.clean_temp_and_caches(
+                    Path(tmp), self.now, '', '', include_system_tmp=False), [])
+                self.assertIn(['npm', 'cache', 'clean', '--force'], [c.args[0] for c in command.call_args_list])
+                self.assertEqual(command.call_args.args[0], ['uv', 'cache', 'clean'])
+                self.assertEqual(sum('timed out' in c.args[0] for c in maint.log.call_args_list), 2)
 
     def test_dry_run_never_mutates_stale_scratch(self):
         with tempfile.TemporaryDirectory() as tmp:

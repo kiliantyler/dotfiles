@@ -49,7 +49,7 @@ Use `mac-maintenance --certificates-only --dry-run` to check expiry immediately 
 Nightly cleanup also does the following.
 
 - Deletes inactive `Shutdown` ticket/CI-named simulators older than 3 days and erases (`xcrun simctl erase`) inactive `Shutdown` reusable simulators over 2 GiB so iOS 27 `PRBPosterExtensionDataStore` caches do not accumulate while device names, UDIDs, and runtimes remain intact.
-- Clears stale inactive `/private/tmp/claude-<uid>/*`, `/private/tmp/{talaria,xenon}-*`, and user temp caches older than 3 days, inactive `DerivedData` older than 7 days, old `~/.t3/scratch` directories older than 14 days, and runs `pnpm`/`npm`/`uv` cache pruning.
+- Clears stale inactive `/private/tmp/claude-<uid>/*`, `/private/tmp/{talaria,xenon}-*`, and user temp caches older than 3 days, inactive `DerivedData` older than 7 days, old `~/.t3/scratch` directories older than 14 days, and runs `pnpm`/`npm`/`uv` cache pruning. A busy `uv` cache is skipped until the next run. Package manager errors and timeouts are logged without interrupting the remaining maintenance tasks.
 - Removes clean, pushed, idle Git worktrees older than 7 days under `/Volumes/Worktrees` and `~/.t3/worktrees` via normal `git worktree remove`, skipping dirty, unpushed, active, or `.env`/`.ipa`/`.xcarchive`-bearing checkouts.
 - When `/System/Volumes/Data` falls below 150 GiB free, releases local Time Machine snapshots only after verifying `tmutil status` reports idle and a newer remote backup is readable on the mounted backup volume; alerts Cowtail via `~/.config/mac-alerts.env` if free disk stays below 100 GiB.
 

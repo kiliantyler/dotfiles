@@ -3,6 +3,7 @@
 import argparse
 import base64
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -194,6 +195,21 @@ def _remove_stale_dir(path, now, max_age, open_files, other_ps, dry_run):
     return True
 
 
+def uv_cache_busy():
+    cache = run_cmd(['uv', 'cache', 'dir'], timeout=10, check=True).stdout.strip()
+    if not os.path.isabs(cache):
+        raise OSError('Cannot determine uv cache path')
+    # Probe only. Close before starting uv so it can acquire its own exclusive lock.
+    try:
+        with (Path(cache) / '.lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        pass
+    except BlockingIOError:
+        return True
+    return False
+
+
 def clean_temp_and_caches(home, now, other_ps, open_files, dry_run=False, include_system_tmp=True):
     removed = []
     if open_files is None:
@@ -242,8 +258,17 @@ def clean_temp_and_caches(home, now, other_ps, open_files, dry_run=False, includ
     # Package manager caches (skip on dry-run)
     if not dry_run:
         for cmd in (['pnpm', 'store', 'prune'], ['npm', 'cache', 'clean', '--force'], ['uv', 'cache', 'clean']):
-            if shutil.which(cmd[0]):
-                run_cmd(cmd, timeout=180)
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                if cmd[0] == 'uv' and uv_cache_busy():
+                    log('uv cache in use, skipping cleanup')
+                    continue
+                run_cmd(cmd, timeout=180, check=True)
+            except subprocess.TimeoutExpired as error:
+                log(f'{cmd[0]} cache cleanup timed out after {error.timeout}s, continuing')
+            except (OSError, subprocess.CalledProcessError) as error:
+                log(f'{cmd[0]} cache cleanup failed ({error}), continuing')
     return removed
 
 
