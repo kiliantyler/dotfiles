@@ -62,8 +62,14 @@ shfmt = "latest"
 [[- if and (not .isWork) (eq .chezmoi.arch "arm64") (stat (joinPath .chezmoi.homeDir ".blaze")) ]]
 
 [tools."http:blaze"]
-[[- $localBlaze := "0.20261202.1-ring" ]]
-[[- if stat (joinPath .chezmoi.homeDir ".local/share/mise/installs/http-blaze" $localBlaze "blaze") ]]
+[[- $localBlaze := "" ]]
+[[- range list "0.20261202.1-sqlx" "0.20261202.1-ring" ]]
+[[- if stat (joinPath $.chezmoi.homeDir ".local/share/mise/installs/http-blaze" . "blaze") ]]
+[[- $localBlaze = . ]]
+[[- break ]]
+[[- end ]]
+[[- end ]]
+[[- if $localBlaze ]]
 version = "[[ $localBlaze ]]"
 [[- else ]]
 version = "0.20261202.1"

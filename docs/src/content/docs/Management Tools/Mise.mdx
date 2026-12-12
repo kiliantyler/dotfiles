@@ -14,7 +14,11 @@ Personal Macs also use the portable SwiftLint release. When `xcode-select -p` po
 
 On a personal Apple Silicon Mac, opt in with `mkdir -p ~/.blaze`, then run `chezmoi apply ~/.config/mise/config.toml` and `mise install http:blaze`. Use `blaze check` inside a Rust crate for incremental feedback. Keep using Cargo for validation and release builds.
 
-The packaged release omits the C compiler settings for nested build scripts. Macs with the local `0.20261202.1-ring` build registered through `mise link` select that build when chezmoi renders the configuration. Other Macs keep the packaged version. To switch back, run `mise uninstall http:blaze@0.20261202.1-ring` and reapply the configuration.
+The mise template prefers `0.20261202.1-sqlx` when linked locally. That build fixes repeated trait resolution during macro compilation and includes the nested C compiler fix from `0.20261202.1-ring`.
+
+Its offline adapter supports SQLx 0.9.1 with committed `.sqlx` metadata and the default `migrations` directory. It adapts file access in memory while compiling the macros. Cargo and the registry sources stay unchanged. In Xenon Sync, run `bash ~/.blaze/local-sqlx/receipt/refresh-tests.sh` from the server directory after changing migrations or adding integration-test queries. The script uses a disposable PostgreSQL 16 container and stores test metadata under `target/blaze-sqlx`. Application queries still require the committed cache.
+
+To roll back, run `mise uninstall http:blaze@0.20261202.1-sqlx` and reapply the configuration. The template selects the linked `0.20261202.1-ring` build if available, then the packaged release.
 
 When changing the package, verify its SHA-256 checksum and run a Rust program that uses `ring` as a build dependency. This checks that the compiler can build and link native code inside a build script. A version check alone can succeed with a missing toolchain.
 
