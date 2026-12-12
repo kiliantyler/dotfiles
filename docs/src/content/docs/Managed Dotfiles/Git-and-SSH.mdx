@@ -19,7 +19,7 @@ One file, `~/.gitconfig`, rendered from `private_dot_gitconfig.tmpl`. The templa
 | `core.editor`, merge and diff tool | `code --wait`                                 |
 | `push.autoSetupRemote`       | `true`                                              |
 
-Signing uses the private key file directly, so it works before anything is loaded into an agent. `allowed-signers` lists the current key and the two keys that signed older commits, so `git log --show-signature` verifies the whole history.
+Signing uses the private key file directly, so it works before anything is loaded into an agent. `allowed-signers` lists current machine keys and historical signing keys, so `git log --show-signature` verifies the whole history.
 
 GitHub access is HTTPS through `gh`. SSH to GitHub works too once the key is registered, but nothing depends on it.
 
