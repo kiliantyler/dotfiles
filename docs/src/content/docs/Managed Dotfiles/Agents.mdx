@@ -13,6 +13,12 @@ sidebar:
 - Plugins: ponytail, i-have-adhd, frontend-design.
 - Hooks: the T3 PR watch hooks below.
 
+## Automated review requests
+
+Claude Code, Codex and Antigravity run the same `PreToolUse` guard before PR comments and shell commands. The shared template loads `software-factory/scripts/review_request.py` from the linked skills collection. In Codex, review and trust the new hook once in `/hooks`. A machine without the linked script skips this check.
+
+The factory reserves each bot request for a specific PR and commit. The hook consumes that reservation once and rejects direct review commands. Ordinary comments pass through. The guard shares state across worktrees under `~/.local/state/skills/review-requests/` and checks prior GitHub commands. If delivery is uncertain, check the PR discussion before proceeding. Keep the reservation in place.
+
 ## T3 PR watch hooks
 
 T3 Code runs Claude Code, Codex and Antigravity. Each runs `~/.agents/hooks/t3-pr-watch.sh` and receives responses in its own hook format. The script scopes its checks to the current T3 thread. When Codex leaves `T3CODE_THREAD_ID` out of the hook environment, the script resolves the hook's session ID through T3's local thread bindings.
