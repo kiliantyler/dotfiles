@@ -65,6 +65,10 @@ Before every `git commit` (amend and reword included) and before creating or ret
 
 Run builds and tests directly with each repository's documented commands on the host. Prepare its pinned toolchain and required services locally. The macOS build VM and `macos-build` wrapper are retired. Repository publication, release signing, physical-device validation and human approval gates retain their existing workflows.
 
+For local Rust edits, default to `blaze check` in the affected crate or workspace for incremental feedback when Blaze is installed. If Blaze is unavailable, fails, stalls, or reports incomplete checks, switch to the repository's Cargo checks. Confirm diagnostics with Cargo before changing code to satisfy Blaze. Always run the repository's required Cargo validation before delivery, even after a clean Blaze check. Keep CI, Git hooks and release builds on their documented commands.
+
+For Xenon Sync, run Blaze from `server/`. With the local SQLx adapter, run `bash ~/.blaze/local-sqlx/receipt/refresh-tests.sh` once when `target/blaze-sqlx/schema.sha256` is missing and again after changing migrations or integration-test queries. This uses disposable PostgreSQL 16 in local Docker. If the script or local Docker is unavailable when a refresh is needed, use Cargo.
+
 Reuse the existing iOS Simulator pool (`iOS Test 1` through `iOS Test 6`, `iPhone Duo`, and existing named project simulators) instead of creating per-ticket simulators. If a test or script must create a temporary simulator, delete it in a `trap` or teardown handler before exiting.
 
 # Releases: tag last

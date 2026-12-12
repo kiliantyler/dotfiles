@@ -85,7 +85,11 @@ The global instructions send every home-directory change through the `dotfiles` 
 
 ## Local validation
 
-Builds and tests run directly on the host with each repository's documented commands and local services. The Tart build VM and `macos-build` wrapper are retired. The global instructions are shared by Codex and Claude Code.
+Codex, Claude Code and Antigravity run builds and tests directly on the host with each repository's documented commands and local services. The Tart build VM and `macos-build` wrapper are retired.
+
+For local Rust edits, agents use [Blaze](/management-tools/mise#optional-blaze-compiler) for incremental checks when installed. They switch to Cargo if Blaze fails, stalls or leaves checks incomplete. Cargo confirms diagnostics and remains mandatory for final validation. CI, Git hooks and release commands stay unchanged.
+
+In a fresh Xenon Sync worktree, agents prepare the local SQLx test cache from `server/` with the installed refresh script. They refresh it again when migrations or integration-test queries change.
 
 ## VS Code
 
