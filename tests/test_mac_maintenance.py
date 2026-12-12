@@ -67,6 +67,33 @@ class MacMaintenanceTests(unittest.TestCase):
                 self.assertEqual(maint.renew_clients(root, self.now, False), ['current', 'current'])
                 self.assertEqual(command.call_count, 3)
 
+    def test_healthy_clients_skip_checks_until_monthly_or_the_renewal_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'schedule.json'
+            talos = root / 'talos/clusterconfig/talosconfig'
+            kube = root / 'kubernetes/kubeconfig'
+            for path in (talos, kube):
+                path.parent.mkdir(parents=True)
+                path.touch()
+            configs = {talos: {'context': 'local', 'contexts': {'local': {'crt': 365}}},
+                       kube: {'users': [{'user': {'client-certificate-data': 45}}]}}
+            def check(day):
+                return maint.renew_clients(root, self.now + day * 86400, False, state)
+            with patch.object(maint, 'read_config', side_effect=configs.get) as read, \
+                    patch.object(maint, 'certificate_expiry', side_effect=lambda days: self.now + days * 86400):
+                self.assertEqual(check(0), ['current', 'current'])
+                read.reset_mock()
+                self.assertEqual(check(14), [])
+                read.assert_not_called()
+                read.side_effect = OSError('unavailable')
+                self.assertEqual(check(15), ['failed', 'failed'])
+                read.side_effect = configs.get
+                configs[kube]['users'][0]['user']['client-certificate-data'] = 365
+                self.assertEqual(check(16), ['current', 'current'])
+                self.assertEqual(check(45), [])
+                self.assertEqual(check(46), ['current', 'current'])
+
     def test_simulator_cleanup_respects_state_age_size_and_activity(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

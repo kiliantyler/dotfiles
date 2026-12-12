@@ -399,10 +399,19 @@ def verify_client(path, node, talos):
                  '-o', 'name'], check=True)
 
 
-def renew_clients(root, now, dry_run):
+def renew_clients(root, now, dry_run, schedule=None, force=False):
+    interval = 30 * 86400
+    if schedule and not force:
+        try:
+            due = json.loads(schedule.read_text())[str(root)]
+            if now < due <= now + interval:
+                return []
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # A missing or invalid schedule must never prevent a check.
     # Keep the original context names, trust roots, endpoints and node selection.
     talos_path = root / 'talos/clusterconfig/talosconfig'
-    cutoff = now + 30 * 86400
+    cutoff = now + interval
+    next_check = cutoff
     results = []
     for path in (talos_path, root / 'kubernetes/kubeconfig'):
         talos = path == talos_path
@@ -421,6 +430,7 @@ def renew_clients(root, now, dry_run):
             expires = certificate_expiry(client[cert])
             log(f'{path.name} expires {datetime.date.fromtimestamp(expires)}')
             if expires > cutoff or dry_run:
+                next_check = min(next_check, expires - interval)
                 results.append('current' if expires > cutoff else 'due')
                 continue
             if talos_path.is_symlink():
@@ -446,7 +456,8 @@ def renew_clients(root, now, dry_run):
                         raise ValueError('different Kubernetes cluster')
                     fresh, = new['users']
                     fresh = fresh['user']
-                if certificate_expiry(fresh[cert]) <= cutoff:
+                expires = certificate_expiry(fresh[cert])
+                if expires <= cutoff:
                     raise ValueError('short renewal')
                 client[cert], client[key] = fresh[cert], fresh[key]
                 candidate = Path(tmp) / path.name
@@ -456,11 +467,18 @@ def renew_clients(root, now, dry_run):
                 if path.is_symlink() or path.read_bytes() != original:
                     raise ValueError('config changed during renewal')
                 candidate.replace(path)
+            next_check = min(next_check, expires - interval)
             results.append('renewed')
         except Exception as error:
             # CLI errors and parsing exceptions may contain credential material.
             log(f'{path.name} renewal failed ({type(error).__name__})')
             results.append('failed')
+    if schedule and not dry_run:
+        try:
+            schedule.parent.mkdir(parents=True, exist_ok=True)
+            schedule.write_text(json.dumps({str(root): now if 'failed' in results else next_check}))
+        except OSError:
+            log('Could not save certificate schedule, will check again on the next run')
     return results
 
 
@@ -526,7 +544,9 @@ def main():
     root = settings.get('HOME_K8S_REPO')
     results = []
     if root:
-        results = renew_clients(Path(root), now, args.dry_run)
+        results = renew_clients(Path(root), now, args.dry_run,
+                                home / '.cache/mac-maintenance-certificates.json', force=args.certificates_only)
+    if results:
         log(f'Talos and Kubernetes certificates: {results}')
         if 'failed' in results and not args.dry_run:
             send_alert(settings, 'certificates', 'Cluster client renewal failed',
