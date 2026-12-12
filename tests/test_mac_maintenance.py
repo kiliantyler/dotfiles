@@ -22,6 +22,51 @@ class MacMaintenanceTests(unittest.TestCase):
         patch.object(maint, 'log').start()
         self.addCleanup(patch.stopall)
 
+    def test_certificate_window_and_verified_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            talos = root / 'talos/clusterconfig/talosconfig'
+            kube = root / 'kubernetes/kubeconfig'
+            for path in (talos, kube):
+                path.parent.mkdir(parents=True)
+            context = {'endpoints': ['control'], 'nodes': ['worker'], 'ca': 'authority',
+                       'crt': 'due', 'key': 'old'}
+            talos.write_text(json.dumps({'context': 'local', 'contexts': {'local': context}}))
+            cluster = {'server': 'https://cluster', 'certificate-authority-data': 'trust'}
+            user = {'client-certificate-data': 'due', 'client-key-data': 'old'}
+            kube.write_text(json.dumps({'clusters': [{'cluster': cluster}], 'users': [{'user': user}],
+                                        'current-context': 'operator'}))
+            original = [p.read_bytes() for p in (talos, kube)]
+
+            def issue(args, **kwargs):
+                target = Path(args[-1])
+                if 'new' in args:
+                    target.write_text(json.dumps({'contexts': {'generated': {
+                        'ca': 'authority', 'crt': 'fresh', 'key': 'new'}}}))
+                else:
+                    self.assertEqual(json.loads(talos.read_text())['contexts']['local']['crt'], 'fresh')
+                    target.write_text(json.dumps({'clusters': [{'cluster': cluster}], 'users': [
+                        {'user': {'client-certificate-data': 'fresh', 'client-key-data': 'new'}}]}))
+
+            with patch.object(maint, 'certificate_expiry', side_effect=lambda c: self.now + (30 if c == 'due' else 365) * 86400), \
+                    patch.object(maint, 'read_config', side_effect=lambda p: json.loads(p.read_text())), \
+                    patch.object(maint, 'run_cmd', side_effect=issue) as command, \
+                    patch.object(maint, 'verify_client') as verify:
+                self.assertEqual(maint.renew_clients(root, self.now, True), ['due', 'due'])
+                command.assert_not_called()
+                self.assertEqual([p.read_bytes() for p in (talos, kube)], original)
+                verify.side_effect = [None, None, RuntimeError('offline')]
+                self.assertEqual(maint.renew_clients(root, self.now, False), ['renewed', 'failed'])
+                self.assertEqual(kube.read_bytes(), original[1])
+                self.assertEqual(json.loads(talos.read_text())['contexts']['local'],
+                                 dict(context, crt='fresh', key='new'))
+                verify.side_effect = None
+                self.assertEqual(maint.renew_clients(root, self.now, False), ['current', 'renewed'])
+                self.assertEqual(json.loads(kube.read_text())['current-context'], 'operator')
+                self.assertEqual(kube.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(maint.renew_clients(root, self.now, False), ['current', 'current'])
+                self.assertEqual(command.call_count, 3)
+
     def test_simulator_cleanup_respects_state_age_size_and_activity(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

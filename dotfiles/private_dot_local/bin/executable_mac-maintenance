@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Scheduled Mac maintenance: simulator hygiene, temp/cache cleanup, idle worktree pruning, and low-disk alerts."""
+"""Scheduled Mac maintenance: cluster certificate renewal, simulator hygiene, temp/cache cleanup, idle worktree pruning, and low-disk alerts."""
 import argparse
+import base64
 import datetime
 import json
 import os
 import re
 import shutil
 import sqlite3
+import ssl
+import tempfile
 import subprocess
 import time
 import urllib.error
@@ -374,9 +377,96 @@ def maybe_reclaim_snapshots(home, free_bytes, dry_run=False):
     return deleted
 
 
-def load_alert_config(path):
+def read_config(path):
+    return json.loads(run_cmd(['yq', '-o=json', '.', str(path)], check=True).stdout)
+
+
+def certificate_expiry(encoded):
+    result = subprocess.run(['/usr/bin/openssl', 'x509', '-noout', '-enddate'],
+                            input=base64.b64decode(encoded), capture_output=True, timeout=10, check=True)
+    return ssl.cert_time_to_seconds(result.stdout.decode().strip().split('=', 1)[1])
+
+
+def verify_client(path, node, talos):
+    if talos:
+        cmd = ['talosctl', '--talosconfig', str(path), '--nodes', node]
+        info = run_cmd(cmd + ['config', 'info'], check=True).stdout
+        if not re.search(r'^Roles:\s+os:admin\s*$', info, re.MULTILINE):
+            raise ValueError('unexpected role')
+        run_cmd(cmd + ['version', '--short'], check=True)
+    else:
+        run_cmd(['kubectl', '--kubeconfig', str(path), 'get', 'namespace', 'kube-system',
+                 '-o', 'name'], check=True)
+
+
+def renew_clients(root, now, dry_run):
+    # Keep the original context names, trust roots, endpoints and node selection.
+    talos_path = root / 'talos/clusterconfig/talosconfig'
+    cutoff = now + 30 * 86400
+    results = []
+    for path in (talos_path, root / 'kubernetes/kubeconfig'):
+        talos = path == talos_path
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError('missing or linked config')
+            original = path.read_bytes()
+            config = read_config(path)
+            if talos:
+                client = config['contexts'][config['context']]
+                cert, key = 'crt', 'key'
+            else:
+                client, = config['users']
+                client = client['user']
+                cert, key = 'client-certificate-data', 'client-key-data'
+            expires = certificate_expiry(client[cert])
+            log(f'{path.name} expires {datetime.date.fromtimestamp(expires)}')
+            if expires > cutoff or dry_run:
+                results.append('current' if expires > cutoff else 'due')
+                continue
+            if talos_path.is_symlink():
+                raise ValueError('linked Talos config')
+            source = config if talos else read_config(talos_path)
+            node = source['contexts'][source['context']]['endpoints'][0]
+            cmd = ['talosctl', '--talosconfig', str(talos_path), '--nodes', node]
+            # Stage both clients in the ignored Talos directory, on the same volume.
+            with tempfile.TemporaryDirectory(dir=talos_path.parent) as tmp:
+                issued = Path(tmp) / 'issued'
+                if talos:
+                    verify_client(path, node, True)
+                    run_cmd(cmd + ['config', 'new', str(issued)], check=True)
+                    fresh, = read_config(issued)['contexts'].values()
+                    if not client['ca'] or fresh['ca'] != client['ca']:
+                        raise ValueError('different Talos CA')
+                else:
+                    run_cmd(cmd + ['kubeconfig', '--merge=false', str(issued)], check=True)
+                    new = read_config(issued)
+                    old_cluster, = config['clusters']
+                    new_cluster, = new['clusters']
+                    if new_cluster['cluster'] != old_cluster['cluster']:
+                        raise ValueError('different Kubernetes cluster')
+                    fresh, = new['users']
+                    fresh = fresh['user']
+                if certificate_expiry(fresh[cert]) <= cutoff:
+                    raise ValueError('short renewal')
+                client[cert], client[key] = fresh[cert], fresh[key]
+                candidate = Path(tmp) / path.name
+                with open(candidate, 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+                    json.dump(config, out, indent=2)
+                verify_client(candidate, node, talos)
+                if path.is_symlink() or path.read_bytes() != original:
+                    raise ValueError('config changed during renewal')
+                candidate.replace(path)
+            results.append('renewed')
+        except Exception as error:
+            # CLI errors and parsing exceptions may contain credential material.
+            log(f'{path.name} renewal failed ({type(error).__name__})')
+            results.append('failed')
+    return results
+
+
+def maintenance_settings(path):
     if not path.is_file():
-        return None
+        return {}
     values = {}
     for raw in path.read_text(encoding='utf-8').splitlines():
         line = raw.strip()
@@ -384,25 +474,21 @@ def load_alert_config(path):
             continue
         key, val = line.split('=', 1)
         values[key.strip()] = val.strip().strip('"').strip("'")
-    url = values.get('COWTAIL_URL', '').rstrip('/')
-    token = values.get('COWTAIL_TOKEN', '')
-    return (url, token) if url and token else None
+    return values
 
 
-def maybe_alert_low_disk(home, free_bytes, dry_run=False):
-    if free_bytes >= LOW_DISK_ALERT_BYTES or dry_run:
+def send_alert(settings, kind, title, body):
+    url = settings.get('COWTAIL_URL', '').rstrip('/')
+    token = settings.get('COWTAIL_TOKEN')
+    if not url or not token:
         return False
-    cfg = load_alert_config(home / '.config/mac-alerts.env')
-    if not cfg:
-        return False
-    url, token = cfg
     day = datetime.datetime.now().astimezone().date().isoformat()
     payload = json.dumps({
         'kind': 'alert',
         'urgency': 'now',
-        'title': f'Mac low disk after maintenance: {free_bytes / 1024**3:.1f} GiB free',
-        'body': f'{DISK_VOLUME} still has {free_bytes / 1024**3:.1f} GiB free after nightly maintenance.',
-        'dedupeKey': f'mac-maintenance:low-disk:{day}',
+        'title': title,
+        'body': body,
+        'dedupeKey': f'mac-maintenance:{kind}:{day}',
     }).encode('utf-8')
     req = urllib.request.Request(
         f'{url}/api/items',
@@ -431,10 +517,23 @@ def free_disk_bytes():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dry-run', action='store_true', help='Report candidates without modifying anything')
+    parser.add_argument('--certificates-only', action='store_true', help='Skip disk and simulator maintenance')
     args = parser.parse_args()
 
     home = Path.home()
     now = time.time()
+    settings = maintenance_settings(home / '.config/mac-alerts.env')
+    root = settings.get('HOME_K8S_REPO')
+    results = []
+    if root:
+        results = renew_clients(Path(root), now, args.dry_run)
+        log(f'Talos and Kubernetes certificates: {results}')
+        if 'failed' in results and not args.dry_run:
+            send_alert(settings, 'certificates', 'Cluster client renewal failed',
+                       f'Talos: {results[0]}. Kubernetes: {results[1]}. Check mac-maintenance.log.')
+    if args.certificates_only:
+        raise SystemExit(1 if not root or 'failed' in results else 0)
+
     before = free_disk_bytes()
     other_ps = other_process_args()
     open_files = current_user_open_files()
@@ -446,7 +545,9 @@ def main():
     mid_free = free_disk_bytes()
     snaps = maybe_reclaim_snapshots(home, mid_free, dry_run=args.dry_run)
     after = free_disk_bytes()
-    alerted = maybe_alert_low_disk(home, after, dry_run=args.dry_run)
+    alerted = not args.dry_run and after < LOW_DISK_ALERT_BYTES and send_alert(
+        settings, 'low-disk', f'Mac low disk after maintenance: {after / 1024**3:.1f} GiB free',
+        f'{DISK_VOLUME} still has {after / 1024**3:.1f} GiB free after nightly maintenance.')
 
     summary = {
         'dryRun': args.dry_run,
@@ -459,6 +560,8 @@ def main():
         'lowDiskAlerted': alerted,
     }
     log(json.dumps(summary))
+    if 'failed' in results:
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':
