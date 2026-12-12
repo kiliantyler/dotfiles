@@ -62,11 +62,16 @@ shfmt = "latest"
 [[- if and (not .isWork) (eq .chezmoi.arch "arm64") (stat (joinPath .chezmoi.homeDir ".blaze")) ]]
 
 [tools."http:blaze"]
+[[- $localBlaze := "0.20261202.1-ring" ]]
+[[- if stat (joinPath .chezmoi.homeDir ".local/share/mise/installs/http-blaze" $localBlaze "blaze") ]]
+version = "[[ $localBlaze ]]"
+[[- else ]]
 version = "0.20261202.1"
 url = "https://blaze-releases.ix.dev/v{{ version }}/blaze-v{{ version }}-aarch64-apple-darwin.tar.gz"
 checksum = "sha256:ff8c7b4abb503670e79105e57e53bc5693feaf6b4bef49920ce5b2713af7dc0e"
 # Blaze looks up the bundled toolchain by content hash under its own home.
 postinstall = 'cp -Rc "$MISE_TOOL_INSTALL_PATH/toolchain" "$HOME/.blaze/"'
+[[- end ]]
 [[- end ]]
 
 [[- if and (not .isWork) (eq (output "xcode-select" "-p" | trim) "/Library/Developer/CommandLineTools") ]]

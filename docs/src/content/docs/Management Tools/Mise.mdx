@@ -14,7 +14,9 @@ Personal Macs also use the portable SwiftLint release. When `xcode-select -p` po
 
 On a personal Apple Silicon Mac, opt in with `mkdir -p ~/.blaze`, then run `chezmoi apply ~/.config/mise/config.toml` and `mise install http:blaze`. Use `blaze check` inside a Rust crate for incremental feedback. Keep using Cargo for validation and release builds.
 
-The pin selects a release with a working bundled toolchain. When updating it, change the SHA-256 checksum too and run `blaze run` on a small Rust program. A version check alone can succeed with a missing toolchain.
+The packaged release omits the C compiler settings for nested build scripts. Macs with the local `0.20261202.1-ring` build registered through `mise link` select that build when chezmoi renders the configuration. Other Macs keep the packaged version. To switch back, run `mise uninstall http:blaze@0.20261202.1-ring` and reapply the configuration.
+
+When changing the package, verify its SHA-256 checksum and run a Rust program that uses `ring` as a build dependency. This checks that the compiler can build and link native code inside a build script. A version check alone can succeed with a missing toolchain.
 
 ## Shims, not activation
 
