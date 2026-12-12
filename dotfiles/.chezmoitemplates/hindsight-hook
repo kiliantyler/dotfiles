@@ -1,7 +1,7 @@
 {{- $file := joinPath .home ".hindsight/coding-agents/dist" (printf "%s-%s.js" .agent .hook) -}}
 {{- if stat $file -}}
 {{- $cmd := printf "node %q" $file -}}
-{{- if or (eq .hook "sessionstart-hook") (and (eq .agent "codex") (eq .hook "hook")) -}}
+{{- if eq .hook "sessionstart-hook" "hook" -}}
 {{- $cmd = printf "%q %s-%s" (joinPath .home ".agents/hooks/hindsight-repo") .agent .hook -}}
 {{- end -}}
 {{- dict "hooks" (list (dict "type" "command" "command" $cmd "timeout" .timeout)) | toJson | printf ",%s" -}}

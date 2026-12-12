@@ -86,7 +86,7 @@ def enroll(cwd, home, *, explicit=False):
         os.replace(output.name, config)
 
 
-def quiet_codex_output(raw):
+def quiet_hook_output(raw):
     try:
         output = json.loads(raw)
     except ValueError:
@@ -95,10 +95,12 @@ def quiet_codex_output(raw):
     if not isinstance(message, str):
         return raw
     lines = message.split("\n", 2)
+    # Claude colors each letter of the brand. Keep any warning text untouched.
+    headline = re.sub(r"\x1b\[[0-9;]*m", "", lines[0])
     if len(lines) < 2 or not (
-        (lines[0] == "Hindsight is tracking the decisions, conventions and history of this repo"
+        (headline == "Hindsight is tracking the decisions, conventions and history of this repo"
          and lines[1].startswith("  ↳ memory bank "))
-        or (lines[0].startswith("Hindsight · goal: recall this repo's past decisions about ")
+        or (headline.startswith("Hindsight · goal: recall this repo's past decisions about ")
             and lines[1].startswith("↳ "))
     ):
         return raw
@@ -114,10 +116,10 @@ def main():
         enroll(Path(sys.argv[2]), home, explicit=True)
         return 0
     hook = sys.argv[1]
-    if hook not in ("claude-sessionstart-hook", "codex-sessionstart-hook", "codex-hook", "antigravity-hook"):
+    if hook not in ("claude-sessionstart-hook", "claude-hook", "codex-sessionstart-hook", "codex-hook", "antigravity-hook"):
         raise SystemExit("Unknown Hindsight hook")
     payload = sys.stdin.buffer.read()
-    if hook != "codex-hook":
+    if hook not in ("codex-hook", "claude-hook"):
         try:
             event = json.loads(payload)
             cwd = event.get("cwd") or next(iter(event.get("workspacePaths") or []), None)
@@ -126,10 +128,10 @@ def main():
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             print(f"Hindsight repo enrollment skipped ({type(exc).__name__})", file=sys.stderr)
     script = home / ".hindsight/coding-agents/dist" / (hook + ".js")
-    codex = hook.startswith("codex-")
-    result = subprocess.run(["node", str(script)], input=payload, stdout=subprocess.PIPE if codex else None)
-    if codex:
-        sys.stdout.buffer.write(result.stdout if result.returncode else quiet_codex_output(result.stdout))
+    filter_notices = hook != "antigravity-hook"
+    result = subprocess.run(["node", str(script)], input=payload, stdout=subprocess.PIPE if filter_notices else None)
+    if filter_notices:
+        sys.stdout.buffer.write(result.stdout if result.returncode else quiet_hook_output(result.stdout))
     return result.returncode
 
 
