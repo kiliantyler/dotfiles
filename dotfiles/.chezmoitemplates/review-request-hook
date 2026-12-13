@@ -1,8 +1,0 @@
-{{- $command := `guard="$HOME/.agents/skills/software-factory/scripts/review_request.py"; [ -r "$guard" ] || exit 0; export PATH="$HOME/.local/share/mise/shims:$PATH"; exec /usr/bin/python3 -I "$guard" hook` -}}
-{{- $hook := dict "type" "command" "command" $command "timeout" 30 -}}
-{{- $comments := ".*(pull_request_respond|comment_on_issue|add_comment_to_issue|add_issue_comment|issue_comment_create)" -}}
-{{- if eq . "antigravity" -}}
-{{- list (merge (dict "matcher" (printf "^(run_command|call_mcp_tool|%s)$" $comments)) $hook) | toJson -}}
-{{- else -}}
-{{- list (dict "matcher" (printf "^(Bash|%s)$" $comments) "hooks" (list $hook)) | toJson -}}
-{{- end -}}
