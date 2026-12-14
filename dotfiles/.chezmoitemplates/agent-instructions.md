@@ -57,6 +57,10 @@ Every code change applies the `test-audit` skill (`/Users/kilian/git/kiliantyler
 
 Fixing a bad test (flaky, over budget, oversized or proving nothing) **must** write its rule: the imperative clause in the skill's defect rules that would have stopped that test being written. Commit it to the skills repo in the same change or one the fix's PR links, and add a CI pattern when a diff can show the cause. Do this even when an existing rule's name already fits. A test fix without its rule is unfinished.
 
+# Test failures: rerun only what failed
+
+When a test run fails, rerun only the failing tests, selected by name (`-only-testing:`, `--filter`, a test path), in the same configuration. Never rerun the whole suite or the original multi-test command to confirm, retry or clear a failure. Check that the runner executed the selected test, and report the first failure and the focused rerun as separate results. Widen the rerun only when the runner cannot select single tests, or when evidence such as shared setup or test order invalidates the passing results; say why and run the smallest affected set.
+
 # Commits: commit-messages before every commit
 
 Before every `git commit` (amend and reword included) and before creating or retitling a pull request, apply the `commit-messages` skill (`/Users/kilian/git/kiliantyler/skills/skills/commit-messages/SKILL.md`). A subject's type decides the next version: GitHub Scheduler suggests a major, minor or patch release from the subjects since the last one.

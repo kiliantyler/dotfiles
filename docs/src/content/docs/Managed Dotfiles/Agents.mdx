@@ -67,6 +67,8 @@ The table at the top of the template records what each agent has, so far only wh
 
 Agents write URLs as clickable links rather than inline code, link Kanvil tickets directly in chat, and skip T3 Code's issue sidebar for those tickets.
 
+After a test failure, agents rerun only the failing tests, selected by name, and report the first failure and the focused rerun separately. They widen the rerun only when the runner cannot select single tests or the failure invalidates the passing results.
+
 Memory, history, and project state under `~/.claude` are not tracked.
 
 ## Skills
