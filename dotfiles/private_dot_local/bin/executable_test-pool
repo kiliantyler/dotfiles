@@ -9,6 +9,7 @@ Called as test-pool, it shows and tunes the queue: status, queue, config, doctor
 import fcntl
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -21,7 +22,7 @@ DEFAULTS = {'enabled': True, 'outside': True, 'simlock': True, 'build': 1, 'sim'
             'warn_total': 2, 'critical_total': 1, 'hold_seconds': 120}
 CLASSES = ('build', 'sim', 'swift', 'leased')  # leased: tests on a Simlock lease; Simlock caps those devices
 NESTED = 'TEST_POOL_JOB'  # set for the real tool, so its own xcrun/swift/xcodebuild calls are not queued again
-POLL = 0.5
+POLL = 5  # seconds a waiter sleeps when no process it watches exits (pressure, config, held slots)
 REPORT_EVERY = 30
 SIMLOCK_RETRY = 5  # seconds between lease requests after Simlock timed one out
 CATALOG_SECONDS = 600
@@ -350,6 +351,24 @@ def processes(state, *extra):
     return table
 
 
+def wait_for_exit(pids, timeout):
+    """Sleep until one of pids exits or timeout passes. A waiter rescans the process table only then, never on a
+    fixed short interval: each scan runs two `ps` over every process on the Mac."""
+    queue = select.kqueue()
+    try:
+        for pid in pids:
+            try:
+                queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                             select.KQ_NOTE_EXIT)], 0)
+            except ProcessLookupError:
+                return  # already gone: look again now
+            except PermissionError:
+                pass  # another user's process; the timeout covers it
+        queue.control(None, 1, timeout)
+    finally:
+        queue.close()
+
+
 def external(state, procs):
     """Builds and tests outside the queue (ordinary shells, absolute paths, other tools), as {pid, label, counted}.
 
@@ -391,19 +410,30 @@ def ancestors(pid, procs):
     return chain
 
 
-def leased_by_other(udid, owner_pid, procs):
-    """Whether the shared simulator pool protocol (/tmp/ios-simulator-pool-$EUID) leases udid to another job."""
-    leases = os.path.join(os.environ.get('IOS_SIMULATOR_POOL_DIR') or f'/tmp/ios-simulator-pool-{os.geteuid()}',
-                          'leases')
+def lease_holder(udid):
+    """The PID in udid's lease under the shared simulator pool protocol (/tmp/ios-simulator-pool-$EUID): 0 for an
+    empty lease file, None for no lease."""
     try:
-        with open(os.path.join(leases, udid + '.lock')) as f:
-            holder = int(f.read().strip() or 0)
+        with open(os.path.join(lease_dir(), udid + '.lock')) as f:
+            return int(f.read().strip() or 0)
     except (OSError, ValueError):
+        return None
+
+
+def lease_dir():
+    return os.path.join(os.environ.get('IOS_SIMULATOR_POOL_DIR') or f'/tmp/ios-simulator-pool-{os.geteuid()}',
+                        'leases')
+
+
+def leased_by_other(udid, owner_pid, procs):
+    """Whether the shared simulator pool protocol leases udid to another job."""
+    holder = lease_holder(udid)
+    if holder is None:
         return False
     if holder > 0 and holder in procs:  # ps lists PID 0, the kernel; an empty lease file is no holder
         return holder not in ancestors(owner_pid, procs)  # our own caller's lease is not a second job
     try:
-        with open(os.path.join(leases, udid + '.pgid')) as f:
+        with open(os.path.join(lease_dir(), udid + '.pgid')) as f:
             group = int(f.read().strip())
     except (OSError, ValueError):
         return False
@@ -652,11 +682,15 @@ def wrap(tool, args):
                                               'label': f'simulator kept for #{job_id}', 'cwd': os.getcwd(),
                                               'queued': queued, 'started': now})
                     break
+                # Every process whose exit can free what this job waits for: other jobs, their callers, outside builds.
+                watch = {o[0] for j in state['jobs'] if j is not job for o in j['owners'] + [j.get('parent') or [0]]}
+                watch.update(p['pid'] for p in external(state, procs))
+                watch.update(lease_holder(d) or 0 for d in job['devices'])
             waited = time.time() - queued
             if waited >= reported:
                 say(f'#{job_id} {need["label"]} waits for {reason} ({int(waited)}s); see test-pool status')
                 reported += REPORT_EVERY
-            time.sleep(POLL)
+            wait_for_exit(watch - {0, pid}, POLL)
     except (Cancelled, KeyboardInterrupt) as stop:
         sig = stop.args[0] if isinstance(stop, Cancelled) else signal.SIGINT
         lease.cancel()
