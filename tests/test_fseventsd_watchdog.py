@@ -25,11 +25,13 @@ class WatchdogTests(unittest.TestCase):
         self.size = '2G'
         self.identity = '0 ' + watchdog.DAEMON + '\n'
         self.bzserv_identity = '0 ' + watchdog.BZSERV_DAEMON + '\n'
+        self.perf_pid = 34567
+        self.cpu_times = {}
         self.swap_summary = 'total = 3072.00M  used = 1500.00M  free = 1572.00M  (encrypted)\n'
         self.free_bytes = 250 * 1024**3
         self.now = 1000
         self.processes = {501: '0 /usr/libexec/logd'}
-        self.sizes = {}
+        self.sizes = {self.perf_pid: '17M'}
         self.run = patch.object(watchdog.subprocess, 'run', side_effect=self.command).start()
         self.kill = patch.object(watchdog.os, 'kill').start()
         patch.object(watchdog.time, 'monotonic', side_effect=lambda: self.now).start()
@@ -47,6 +49,8 @@ class WatchdogTests(unittest.TestCase):
                 if not self.bzserv_installed:
                     raise subprocess.CalledProcessError(113, args)
                 text = f'system/com.backblaze.bzserv = {{\n\tpid = {self.bzserv_pid}\n}}\n'
+            elif service == 'system/com.apple.PerfPowerServices':
+                text = f'system/com.apple.PerfPowerServices = {{\n\tpid = {self.perf_pid}\n}}\n'
             else:
                 text = f'system/com.apple.fseventsd = {{\n\tpid = {self.pid}\n}}\n'
         elif args[0] == '/usr/bin/vmmap':
@@ -56,9 +60,12 @@ class WatchdogTests(unittest.TestCase):
             text = self.swap_summary
         elif args[:2] == ('/bin/ps', '-Ao'):
             text = ''.join(f'{pid:>6} {identity}\n' for pid, identity in self.processes.items())
+        elif args[0] == '/bin/ps' and args[-1] == 'time=':
+            text = self.cpu_times.get(int(args[2]), '0:00.00') + '\n'
         elif args[0] == '/bin/ps':
             pid = int(args[2])
-            text = self.bzserv_identity if pid == self.bzserv_pid else self.identity
+            text = {self.bzserv_pid: self.bzserv_identity,
+                    self.perf_pid: '0 ' + watchdog.PERFPOWER_DAEMON + '\n'}.get(pid, self.identity)
         else:
             self.fail(f'unexpected command: {args}')
         return subprocess.CompletedProcess(args, 0, stdout=text)
@@ -132,7 +139,30 @@ class WatchdogTests(unittest.TestCase):
                 self.size = text
                 with self.assertRaises(ValueError):
                     watchdog.footprint(self.pid)
+        for text, expected in [('507:59.46', 30479.46), ('12:03:04.50', 43384.5), ('1-02:03:04', 93784)]:
+            with self.subTest(text=text):
+                self.cpu_times[self.pid] = text
+                self.assertAlmostEqual(watchdog.cpu_seconds(self.pid), expected)
+        for text in ['', 'unknown', '59.46', '1:2:3:4']:
+            with self.subTest(text=text):
+                self.cpu_times[self.pid] = text
+                with self.assertRaises(ValueError):
+                    watchdog.cpu_seconds(self.pid)
         self.kill.assert_not_called()
+
+    def test_perfpowerservices_is_signalled_once_cpu_stays_high_for_five_checks(self):
+        guard, used = self.guard.perfpowerservices, 0.0
+        def check(share):  # one 60-second check at `share` of a core
+            nonlocal used
+            self.now += 60
+            used += 60 * share
+            self.cpu_times[self.perf_pid] = f'{int(used // 60)}:{used % 60:05.2f}'
+            guard.poll()
+        for share in [1.8, 1.8, 1.8, 1.8, 0.4, 1.8, 1.8, 1.8, 1.8]:  # first is the baseline; 0.4 resets the run
+            check(share)
+        self.kill.assert_not_called()
+        check(1.8)
+        self.kill.assert_called_once_with(self.perf_pid, signal.SIGTERM)
 
     def test_bzserv_sustained_limit_signals_once_and_absent_is_noop(self):
         self.sizes[self.bzserv_pid] = '25G'

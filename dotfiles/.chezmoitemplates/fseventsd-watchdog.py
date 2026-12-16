@@ -1,4 +1,5 @@
-"""Recover fseventsd, bzserv, and iOS simulator logd processes after sustained excessive memory use, and alert on low disk or high swap."""
+"""Recover fseventsd, bzserv, and iOS simulator logd processes after sustained excessive memory use, PerfPowerServices after
+sustained excessive CPU use, and alert on low disk or high swap."""
 import datetime
 import json
 import math
@@ -12,6 +13,10 @@ import urllib.request
 
 DAEMON = '/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd'
 BZSERV_DAEMON = '/Applications/Backblaze.app/Contents/MacOS/bzserv'
+# PerfPowerServices can spin: one used 57-183% CPU for two days, polling CoreLocation about once a second.
+PERFPOWER_DAEMON = '/usr/libexec/PerfPowerServices'
+PERFPOWER_CPU_LIMIT = 0.5  # of one core, averaged over each check
+PERFPOWER_CHECKS = 5
 LIMIT_BYTES = 2 * 1024**3
 INTERVAL_SECONDS = 60
 COOLDOWN_SECONDS = 600
@@ -53,6 +58,18 @@ def footprint(pid):
     if not math.isfinite(size):
         raise ValueError('vmmap reported an invalid physical footprint')
     return size
+
+
+def cpu_seconds(pid):
+    """Cumulative CPU time, from ps's [dd-][hh:]mm:ss.cc."""
+    text = output('/bin/ps', '-p', str(pid), '-o', 'time=').strip()
+    match = re.fullmatch(r'(?:([0-9]+)-)?((?:[0-9]+:){1,2}[0-9]+(?:\.[0-9]+)?)', text)
+    if not match:
+        raise ValueError('ps did not report CPU time')
+    seconds = 0.0
+    for part in match[2].split(':'):
+        seconds = seconds * 60 + float(part)
+    return seconds + int(match[1] or 0) * 86400
 
 
 def swap_used_bytes():
@@ -126,8 +143,11 @@ def log(message):
 
 class ServiceGuard:
     def __init__(self, name, service, daemon, limit_bytes=LIMIT_BYTES,
-                 cooldown_seconds=COOLDOWN_SECONDS, optional=False):
+                 cooldown_seconds=COOLDOWN_SECONDS, optional=False, cpu_limit=None, checks=2):
         self.name = name
+        self.cpu_limit = cpu_limit  # share of one core between checks; None skips the CPU check
+        self.checks = checks
+        self.cpu_sample = None  # (pid, CPU seconds, monotonic time) at the last check
         self.service = service
         self.daemon = daemon
         self.limit_bytes = limit_bytes
@@ -151,8 +171,15 @@ class ServiceGuard:
             if self.signalled_pid is not None and self.signalled_pid == self.pid:
                 log(f'launchd replaced {self.name} PID {self.pid} with PID {pid}')
             self.pid, self.over_limit = pid, 0
-        self.over_limit = self.over_limit + 1 if size >= self.limit_bytes else 0
-        if (self.over_limit < 2 or pid == self.signalled_pid or
+        cpu = self.cpu_share(pid)
+        if size >= self.limit_bytes:
+            reason = f'footprint {size / 1024**3:.2f} GiB exceeded {self.limit_bytes / 1024**3:.0f} GiB'
+        elif self.cpu_limit is not None and cpu >= self.cpu_limit:
+            reason = f'CPU {cpu:.0%} of one core exceeded {self.cpu_limit:.0%}'
+        else:
+            reason = None
+        self.over_limit = self.over_limit + 1 if reason else 0
+        if (self.over_limit < self.checks or pid == self.signalled_pid or
                 time.monotonic() - self.last_signal < self.cooldown_seconds):
             return
         # Recheck launchd ownership and executable identity immediately before signalling.
@@ -162,14 +189,26 @@ class ServiceGuard:
             raise ValueError(f'{self.name} identity changed before recovery')
         os.kill(pid, signal.SIGTERM)
         self.signalled_pid, self.last_signal = pid, time.monotonic()
-        log(f'sent SIGTERM to {self.name} PID {pid}: footprint {size / 1024**3:.2f} GiB '
-            f'exceeded {self.limit_bytes / 1024**3:.0f} GiB on two consecutive checks')
+        log(f'sent SIGTERM to {self.name} PID {pid}: {reason} on {self.checks} consecutive checks')
+
+    def cpu_share(self, pid):
+        """CPU time used since the previous check, as a share of one core; 0 without a baseline for this PID."""
+        if self.cpu_limit is None:
+            return 0.0
+        sample, previous = (pid, cpu_seconds(pid), time.monotonic()), self.cpu_sample
+        self.cpu_sample = sample
+        if not previous or previous[0] != pid or sample[2] <= previous[2]:
+            return 0.0
+        return (sample[1] - previous[1]) / (sample[2] - previous[2])
 
 
 class Watchdog:
     def __init__(self, alerts_env_path=ALERTS_ENV_PATH):
         self.fseventsd = ServiceGuard('fseventsd', 'system/com.apple.fseventsd', DAEMON)
         self.bzserv = ServiceGuard('bzserv', 'system/com.backblaze.bzserv', BZSERV_DAEMON, optional=True)
+        self.perfpowerservices = ServiceGuard('PerfPowerServices', 'system/com.apple.PerfPowerServices',
+                                              PERFPOWER_DAEMON, optional=True, cpu_limit=PERFPOWER_CPU_LIMIT,
+                                              checks=PERFPOWER_CHECKS)
         self.simulator_over_limit = {}
         self.alerts_env_path = alerts_env_path
         self.alert_streaks = {'low-disk': 0, 'high-swap': 0}
@@ -248,19 +287,15 @@ class Watchdog:
 
 def main():
     watchdog = Watchdog()
-    log('watching fseventsd, bzserv, simulator logd, disk, and swap every 60 seconds; '
-        '2 GiB memory limit, two checks, 600-second cooldown')
+    log('watching fseventsd, bzserv, PerfPowerServices, simulator logd, disk, and swap every 60 seconds; '
+        '2 GiB memory limit, two checks (PerfPowerServices also 50% CPU, five checks), 600-second cooldown')
     while True:
-        try:
-            watchdog.poll()
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            watchdog.fseventsd.over_limit = 0
-            log(f'fseventsd check failed; no recovery requested: {error}')
-        try:
-            watchdog.poll_bzserv()
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            watchdog.bzserv.over_limit = 0
-            log(f'bzserv check failed; no recovery requested: {error}')
+        for guard in (watchdog.fseventsd, watchdog.bzserv, watchdog.perfpowerservices):
+            try:
+                guard.poll()
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                guard.over_limit = 0
+                log(f'{guard.name} check failed; no recovery requested: {error}')
         try:
             watchdog.poll_simulators()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
