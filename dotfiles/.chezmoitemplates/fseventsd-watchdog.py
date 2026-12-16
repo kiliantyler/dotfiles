@@ -1,5 +1,5 @@
-"""Recover fseventsd, bzserv, and iOS simulator logd processes after sustained excessive memory use, PerfPowerServices after
-sustained excessive CPU use, and alert on low disk or high swap."""
+"""Recover fseventsd, bzserv, iOS simulator logd and T3 Code's device hub after sustained excessive memory use,
+PerfPowerServices after sustained excessive CPU use, and alert on low disk or high swap."""
 import datetime
 import json
 import math
@@ -28,6 +28,8 @@ ALERT_COOLDOWN_SECONDS = 6 * 3600
 ALERTS_ENV_PATH = '/etc/mac-alerts.env'
 # A simulator's logd can outlive its device and leak; one reached 78 GB in seven hours.
 SIMULATOR_LOGD = re.compile(r'\.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/logd$')
+# T3 Code's Device panel server, run by T3 Code as Node; one held 5.1 GB, nearly all swapped, after four idle days.
+DEVICE_HUB = re.compile(r'/\.t3/tools/expo-device-hub/[^/]+/node_modules/expo-device-hub/dist/server/cli\.mjs( |$)')
 SWAP_USED_RE = re.compile(r'\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?)B?')
 
 
@@ -126,12 +128,13 @@ def post_cowtail_alert(url, token, title, body, dedupe_key):
         response.read()
 
 
-def simulator_logds():
-    """Map each running simulator logd PID to its (uid, command) identity."""
+def matching(pattern, field):
+    """Map each running process whose ps `field` (comm: executable, command: with arguments) matches pattern to its
+    (uid, field) identity."""
     found = {}
-    for line in output('/bin/ps', '-Ao', 'pid=,uid=,comm=').splitlines():
+    for line in output('/bin/ps', '-Ao', f'pid=,uid=,{field}=').splitlines():
         fields = line.split(maxsplit=2)
-        if len(fields) == 3 and SIMULATOR_LOGD.search(fields[2]):
+        if len(fields) == 3 and pattern.search(fields[2]):
             found[int(fields[0])] = (fields[1], fields[2])
     return found
 
@@ -157,6 +160,9 @@ class ServiceGuard:
         self.over_limit = 0
         self.signalled_pid = None
         self.last_signal = -math.inf
+
+    def reset(self):
+        self.over_limit = 0
 
     def poll(self):
         try:
@@ -202,6 +208,37 @@ class ServiceGuard:
         return (sample[1] - previous[1]) / (sample[2] - previous[2])
 
 
+class ProcessGuard:
+    """Memory recovery for processes found by what they run, not by a launchd service: any number, any user."""
+
+    def __init__(self, name, pattern, field='comm'):
+        self.name, self.pattern, self.field = name, pattern, field
+        self.over_limit = {}
+
+    def reset(self):
+        self.over_limit = {}
+
+    def poll(self):
+        counts = {}
+        for pid, identity in matching(self.pattern, self.field).items():
+            try:
+                size = footprint(pid)
+            except (ValueError, subprocess.SubprocessError):
+                continue  # exited between ps and vmmap; its count starts over
+            counts[pid] = self.over_limit.get(pid, 0) + 1 if size >= LIMIT_BYTES else 0
+            if counts[pid] < 2:
+                continue
+            del counts[pid]
+            # Recheck identity immediately before signalling: the PID may have been reused.
+            if matching(self.pattern, self.field).get(pid) != identity:
+                log(f'{self.name} PID {pid} changed identity; no recovery requested')
+                continue
+            os.kill(pid, signal.SIGTERM)
+            log(f'sent SIGTERM to {self.name} PID {pid}: footprint {size / 1024**3:.2f} GiB '
+                'exceeded 2 GiB on two consecutive checks')
+        self.over_limit = counts
+
+
 class Watchdog:
     def __init__(self, alerts_env_path=ALERTS_ENV_PATH):
         self.fseventsd = ServiceGuard('fseventsd', 'system/com.apple.fseventsd', DAEMON)
@@ -209,7 +246,9 @@ class Watchdog:
         self.perfpowerservices = ServiceGuard('PerfPowerServices', 'system/com.apple.PerfPowerServices',
                                               PERFPOWER_DAEMON, optional=True, cpu_limit=PERFPOWER_CPU_LIMIT,
                                               checks=PERFPOWER_CHECKS)
-        self.simulator_over_limit = {}
+        self.simulator_logd = ProcessGuard('simulator logd', SIMULATOR_LOGD)
+        # T3 Code starts a new hub when the Device panel or a device tool next needs one.
+        self.device_hub = ProcessGuard('T3 device hub', DEVICE_HUB, field='command')
         self.alerts_env_path = alerts_env_path
         self.alert_streaks = {'low-disk': 0, 'high-swap': 0}
         self.last_alert = {'low-disk': -math.inf, 'high-swap': -math.inf}
@@ -229,24 +268,7 @@ class Watchdog:
         self.bzserv.poll()
 
     def poll_simulators(self):
-        counts = {}
-        for pid, identity in simulator_logds().items():
-            try:
-                size = footprint(pid)
-            except (ValueError, subprocess.SubprocessError):
-                continue  # exited between ps and vmmap; its count starts over
-            counts[pid] = self.simulator_over_limit.get(pid, 0) + 1 if size >= LIMIT_BYTES else 0
-            if counts[pid] < 2:
-                continue
-            del counts[pid]
-            # Recheck identity immediately before signalling: the PID may have been reused.
-            if simulator_logds().get(pid) != identity:
-                log(f'simulator logd PID {pid} changed identity; no recovery requested')
-                continue
-            os.kill(pid, signal.SIGTERM)
-            log(f'sent SIGTERM to simulator logd PID {pid}: footprint {size / 1024**3:.2f} GiB '
-                'exceeded 2 GiB on two consecutive checks')
-        self.simulator_over_limit = counts
+        self.simulator_logd.poll()
 
     def _maybe_alert(self, kind, triggered, title, body):
         if not triggered:
@@ -287,20 +309,16 @@ class Watchdog:
 
 def main():
     watchdog = Watchdog()
-    log('watching fseventsd, bzserv, PerfPowerServices, simulator logd, disk, and swap every 60 seconds; '
-        '2 GiB memory limit, two checks (PerfPowerServices also 50% CPU, five checks), 600-second cooldown')
+    log('watching fseventsd, bzserv, PerfPowerServices, simulator logd, T3 device hub, disk, and swap every 60 '
+        'seconds; 2 GiB memory limit, two checks (PerfPowerServices also 50% CPU, five checks), 600-second cooldown')
     while True:
-        for guard in (watchdog.fseventsd, watchdog.bzserv, watchdog.perfpowerservices):
+        for guard in (watchdog.fseventsd, watchdog.bzserv, watchdog.perfpowerservices, watchdog.simulator_logd,
+                      watchdog.device_hub):
             try:
                 guard.poll()
             except (OSError, ValueError, subprocess.SubprocessError) as error:
-                guard.over_limit = 0
+                guard.reset()
                 log(f'{guard.name} check failed; no recovery requested: {error}')
-        try:
-            watchdog.poll_simulators()
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            watchdog.simulator_over_limit = {}
-            log(f'simulator logd check failed; no recovery requested: {error}')
         try:
             watchdog.poll_resources()
         except (OSError, ValueError, subprocess.SubprocessError) as error:

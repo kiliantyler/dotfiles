@@ -59,7 +59,10 @@ class WatchdogTests(unittest.TestCase):
         elif args[0] == '/usr/sbin/sysctl':
             text = self.swap_summary
         elif args[:2] == ('/bin/ps', '-Ao'):
-            text = ''.join(f'{pid:>6} {identity}\n' for pid, identity in self.processes.items())
+            # A (comm, command) pair answers by the field asked for: comm is the executable, command adds arguments.
+            field = 1 if args[2].endswith('command=') else 0
+            text = ''.join(f'{pid:>6} {identity[field] if isinstance(identity, tuple) else identity}\n'
+                           for pid, identity in self.processes.items())
         elif args[0] == '/bin/ps' and args[-1] == 'time=':
             text = self.cpu_times.get(int(args[2]), '0:00.00') + '\n'
         elif args[0] == '/bin/ps':
@@ -184,6 +187,20 @@ class WatchdogTests(unittest.TestCase):
         self.kill.assert_not_called()
         self.guard.poll_simulators()
         self.kill.assert_called_once_with(leaking, signal.SIGTERM)
+
+    def test_t3_device_hub_is_found_by_its_script_and_signalled_over_limit_twice(self):
+        app = '/Applications/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly)'
+        hub, other = 5151, 5152
+        self.processes.update({
+            hub: (f'501 {app}', f'501 {app} /Users/me/.t3/tools/expo-device-hub/0.26.1/node_modules/expo-device-hub/'
+                                'dist/server/cli.mjs --port 52049 --host 127.0.0.1 --require-token'),
+            other: (f'501 {app}', f'501 {app} /Users/me/.t3/tools/agent-device/0.22.0/node_modules/agent-device/dist/'
+                                  'src/internal/daemon.js')})
+        self.sizes.update({hub: '5.1G', other: '5.1G'})
+        self.guard.device_hub.poll()
+        self.kill.assert_not_called()
+        self.guard.device_hub.poll()
+        self.kill.assert_called_once_with(hub, signal.SIGTERM)
 
     def test_reused_simulator_logd_pid_is_not_signalled(self):
         self.processes[4242] = '501 ' + SIMULATOR_LOGD
