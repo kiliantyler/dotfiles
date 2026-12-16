@@ -24,8 +24,13 @@ DEVICES = {'devices': {
     'com.apple.CoreSimulator.SimRuntime.iOS-27-1': [{'udid': PAD, 'name': 'iPad'},
                                                      {'udid': PHONE, 'name': 'iPhone'}],
 }}
+# A fake's wait: a read that times out on a FIFO nobody writes sleeps without forking `sleep` 20 times a second
+# (Homebrew bash: macOS's bash 3.2 takes whole seconds only). A fake whose test is gone exits instead of waiting on.
+NAP = r'''exec 9<> "$FAKE_DIR/nap"
+nap() { [ -d "$FAKE_DIR" ] || exit 1; read -r -t 0.05 -u 9; }
+'''
 # Every fake Xcode tool. `simctl list` answers at once; anything else records its start and waits for its gate.
-FAKE = r'''#!/bin/bash
+FAKE = r'''#!/opt/homebrew/bin/bash
 trap 'trap - INT; kill -INT $$' INT  # die of SIGINT like a real tool, not only after the sleeping child does
 [ "$1 $2" = "simctl list" ] && exec cat "$FAKE_DIR/devices.json"
 tag=${FAKE_TAG:-${PWD##*/}}
@@ -33,12 +38,12 @@ if [ -n "${FAKE_ECHO:-}" ]; then printf '%s\n' "$0" "$@" "$PWD" "${TEST_POOL_JOB
 printf '%s\n' "$@" > "$FAKE_DIR/args-$tag"
 echo "start $tag $$ ${TEST_POOL_JOB:-}" >> "$FAKE_DIR/events"
 [ -n "${FAKE_NESTED:-}" ] && FAKE_NESTED= FAKE_TAG=$tag-nested xcodebuild build
-until [ -e "$FAKE_DIR/gates/$tag" ]; do sleep 0.05; done
+@NAP@until [ -e "$FAKE_DIR/gates/$tag" ]; do nap; done
 exit "${FAKE_STATUS:-0}"
-'''
+'''.replace('@NAP@', NAP)
 # Simlock's CLI. A lease waits while simlock-busy exists, fails once with simlock-fail's "EXIT CODE", or grants a
 # device and holds it until the bound PID exits or it is stopped, as Simlock's holder does.
-SIMLOCK = r'''#!/bin/bash
+SIMLOCK = r'''#!/opt/homebrew/bin/bash
 echo "$*" >> "$FAKE_DIR/simlock-calls"
 case "$1 $2" in
   "--local catalog") exec cat "$FAKE_DIR/catalog.json" ;;
@@ -51,13 +56,13 @@ if [ -s "$FAKE_DIR/simlock-fail" ]; then
   echo "{\"error\":{\"code\":\"$code\",\"message\":\"refused\"}}" >&2; exit "$status"
 fi
 trap 'if [ -n "$address" ]; then log ended $address; else log withdrawn $model; fi; exit 0' TERM
-while [ -e "$FAKE_DIR/simlock-busy" ]; do sleep 0.05; done
+@NAP@while [ -e "$FAKE_DIR/simlock-busy" ]; do nap; done
 address=$(printf 'AAAAAAAA-0000-0000-0000-%012d' "$bound")  # one device per holder, like Simlock
 log granted $address $model $os $bound
 echo "{\"device\":{\"address\":\"$address\"},\"environment\":{\"SIMLOCK_IOS_DEVICE_SET\":\"/simlock-set\"},\"lease\":{}}"
-while kill -0 "$bound" 2>/dev/null; do sleep 0.05; done
+while kill -0 "$bound" 2>/dev/null; do nap; done
 log ended $address
-'''
+'''.replace('@NAP@', NAP)
 CATALOG = {'platforms': [{'platform': 'ios', 'modelRuntimes': {'iPhone': ['27.1', '27.3'], 'iPad': ['26.0']}}]}
 
 
@@ -70,6 +75,7 @@ class Pool(unittest.TestCase):
         (self.fake / 'gates').mkdir(parents=True)
         (self.fake / 'devices.json').write_text(json.dumps(DEVICES))
         (self.fake / 'events').touch()
+        os.mkfifo(self.fake / 'nap')
         real = self.root / 'real'
         real.mkdir()
         for tool in ('xcodebuild', 'xcrun', 'swift'):
@@ -93,16 +99,20 @@ class Pool(unittest.TestCase):
         self.pool('config', 'outside', 'false')
 
     def stop_all(self):
+        # Each started command leads its own process group, so this reaches what it spawned: a nested tool, or one
+        # a killed `bash -c` caller left behind, which killing the leader alone would leave waiting forever.
         for p in self.procs:
-            if p.poll() is None:
-                p.kill()
-                p.wait()
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
 
     def start(self, tag, *command, **env):
         """Run command in its own checkout directory named tag; the fake inside records `start tag`."""
         checkout = self.root / 'checkouts' / tag
         checkout.mkdir(parents=True, exist_ok=True)
-        p = subprocess.Popen(command, cwd=checkout, env={**self.env, **env},
+        p = subprocess.Popen(command, cwd=checkout, env={**self.env, **env}, start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs.append(p)
         return p
@@ -249,7 +259,7 @@ class Limits(Pool):
             shutil.copy(os.path.realpath('/opt/homebrew/bin/bash'), tool)
         fifo = self.root / f'outside/{action}.fifo'
         os.mkfifo(fifo)  # blocks in open(); a child process would outlive a kill and hold the test's pipes
-        p = subprocess.Popen([tool, '-c', 'read < "$0"', fifo, action])
+        p = subprocess.Popen([tool, '-c', 'read < "$0"', fifo, action], start_new_session=True)
         self.procs.append(p)
         self.until(lambda: p.pid in [x['pid'] for x in json.loads(self.pool('status', '--json'))['external']],
                    'the outside build to show')
