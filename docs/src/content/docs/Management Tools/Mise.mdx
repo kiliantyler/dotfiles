@@ -18,6 +18,26 @@ For a single Mac, follow the [gateway setup](https://incubator.callstack.com/sim
 
 Enable Simlock hosts in T3 Labs and add the pool in Devices with a separate agent token and a two-device limit. Keep tokens out of shell history and dotfiles. Check `simlock --gateway worker list` and `simlock --gateway daemon status` after setup or a tool upgrade. Verify the pool in T3 by opening a model and returning it. Returning a pooled simulator wipes its contents.
 
+### Additional Mac worker
+
+To let a second Mac reach the gateway over SSH, put its SSH alias alone in
+`~/.simlock/worker-host` on the gateway Mac. Keep that file local. Verify
+noninteractive SSH, apply `~/Library/LaunchAgents/dev.kilian.simlock-uplink.plist`
+with chezmoi and load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.kilian.simlock-uplink.plist`.
+The LaunchAgent reconnects on disconnect. Both listeners use loopback.
+
+On the worker, use the same Simlock and agent-device versions. Set
+`capabilities.agent-device.command` to the package's executable, since a
+package manager's shell wrapper can hide its metadata. Join with a dedicated
+worker token and `ws://127.0.0.1:14700`. Start with one running iOS device,
+no prewarming and no runtime downloads. Verify an actual lease on that worker
+with `simlock --gateway worker list`. A device's catalog version can differ
+from its leased runtime. Xcode tests stay local. The gateway can offload
+compatible Device panel sessions, including app installation and input.
+
+To retire the tunnel, run `launchctl bootout gui/$(id -u)/dev.kilian.simlock-uplink`,
+remove the alias file and reapply the plist target.
+
 ## Optional Blaze compiler
 
 On a personal Apple Silicon Mac, opt in with `mkdir -p ~/.blaze`, then run `chezmoi apply ~/.config/mise/config.toml` and `mise install http:blaze`. Use `blaze check` inside a Rust crate for incremental feedback. Keep using Cargo for validation and release builds.

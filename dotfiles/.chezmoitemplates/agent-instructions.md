@@ -75,7 +75,7 @@ For Xenon Sync, run Blaze from `server/`. With the local SQLx adapter, run `bash
 
 For interactive iOS checks in T3 Code, prefer a compatible simulator from the Simlock host in `device_list` when configured. Use `device_open` and its bound command. Return your lease with `device_close` and `shutdown: true` when finished. Returning a pooled device wipes it. Keep a requested device, a required local service or a repository's existing lease on its original host. Never take over another session's device.
 
-For local test runners, reuse the existing iOS Simulator pool (`iOS Test 1` through `iOS Test 6`, `iPhone Duo`, and existing named project simulators) instead of creating per-ticket simulators. If a test or script must create a temporary simulator, delete it in a `trap` or teardown handler before exiting.
+Run each project's normal test command. For local XCTest, let its runner or the agent wrapper acquire a local Simlock lease. Never reserve a second device through MCP. Use a named local test device for explicit selectors and workflows that need Xcode's default set. Do not create a numbered pool or per-ticket simulators on a Mac with Simlock. If a test must create a temporary simulator, delete it in teardown.
 
 # Releases: tag last
 

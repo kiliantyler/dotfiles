@@ -1,0 +1,30 @@
+{{- $file := joinPath .chezmoi.homeDir ".simlock/worker-host" -}}
+{{- if stat $file -}}
+{{- $host := include $file | trim -}}
+{{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" $host) -}}
+{{- fail "Expected one SSH alias in .simlock/worker-host" -}}
+{{- end -}}
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.kilian.simlock-uplink</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/ssh</string>
+        <string>-NT</string>
+        <string>-oBatchMode=yes</string>
+        <string>-oExitOnForwardFailure=yes</string>
+        <string>-oConnectTimeout=10</string>
+        <string>-oServerAliveInterval=15</string>
+        <string>-oServerAliveCountMax=3</string>
+        <string>-R</string>
+        <string>127.0.0.1:14700:127.0.0.1:4700</string>
+        <string>{{ $host }}</string>
+    </array>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>20</integer>
+</dict>
+</plist>
+{{ end -}}
