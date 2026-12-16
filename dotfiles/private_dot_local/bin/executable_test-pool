@@ -275,9 +275,11 @@ class Lease:
         while True:
             # Files, not pipes: the holder outlives this process's exec and must never write into a closed pipe.
             with open(grant, 'w') as out, open(errors, 'w') as err:
+                # Agent shells can kill the entire command group as soon as Xcode exits.
+                # Keep the holder alive to observe --bind-pid and release that one lease.
                 self.cli = subprocess.Popen(['simlock', '--local', 'lease', '--platform', 'ios', '--device', model,
                                              '--os', runtime, '--bind-pid', str(pid), '--label', label],
-                                            stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+                                            stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
             while self.cli.poll() is None:
                 with open(grant) as f:
                     line = f.readline()

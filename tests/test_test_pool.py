@@ -444,6 +444,14 @@ class SimlockRoute(Pool):
         self.assertEqual(run.returncode, 65)
         self.until_ended(address)
 
+    def test_killing_the_command_group_still_returns_the_lease(self):
+        run = self.named('cancelled')
+        self.until_started('cancelled')
+        _, address, *_ = self.granted(1)
+        os.killpg(run.pid, signal.SIGKILL)
+        self.assertEqual(run.wait(CEILING), -signal.SIGKILL)
+        self.until_ended(address)
+
     def test_leased_tests_overlap_as_far_as_simlock_grants(self):
         self.named('phone', 'name=iPhone')
         self.named('pad', 'name=iPad')
