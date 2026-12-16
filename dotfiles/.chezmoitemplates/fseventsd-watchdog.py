@@ -1,5 +1,5 @@
 """Recover fseventsd, bzserv, iOS simulator logd and T3 Code's device hub after sustained excessive memory use,
-PerfPowerServices after sustained excessive CPU use, and alert on low disk or high swap."""
+PerfPowerServices after sustained excessive CPU use, and alert on low disk or sustained swapping."""
 import datetime
 import json
 import math
@@ -23,7 +23,8 @@ COOLDOWN_SECONDS = 600
 COMMAND_TIMEOUT_SECONDS = 30
 DISK_VOLUME = '/System/Volumes/Data'
 DISK_MIN_FREE_BYTES = 100 * 1024**3
-SWAP_MAX_USED_BYTES = 6 * 1024**3
+# Swap in use only records past pressure: macOS leaves idle pages there. Alert on what is written to it now.
+SWAPOUT_MAX_BYTES_PER_MINUTE = 512 * 1024**2
 ALERT_COOLDOWN_SECONDS = 6 * 3600
 ALERTS_ENV_PATH = '/etc/mac-alerts.env'
 # A simulator's logd can outlive its device and leak; one reached 78 GB in seven hours.
@@ -83,6 +84,16 @@ def swap_used_bytes():
     if not math.isfinite(size):
         raise ValueError('sysctl reported invalid swap usage')
     return size
+
+
+def swapout_bytes():
+    """Bytes written to swap since boot, from vm_stat."""
+    text = output('/usr/bin/vm_stat')
+    page = re.search(r'page size of ([0-9]+) bytes', text)
+    count = re.search(r'^Swapouts:\s+([0-9]+)\.$', text, re.MULTILINE)
+    if not page or not count:
+        raise ValueError('vm_stat did not report swapouts')
+    return int(count[1]) * int(page[1])
 
 
 def disk_free_bytes(path=DISK_VOLUME):
@@ -250,8 +261,9 @@ class Watchdog:
         # T3 Code starts a new hub when the Device panel or a device tool next needs one.
         self.device_hub = ProcessGuard('T3 device hub', DEVICE_HUB, field='command')
         self.alerts_env_path = alerts_env_path
-        self.alert_streaks = {'low-disk': 0, 'high-swap': 0}
-        self.last_alert = {'low-disk': -math.inf, 'high-swap': -math.inf}
+        self.alert_streaks = {'low-disk': 0, 'swapping': 0}
+        self.last_alert = {'low-disk': -math.inf, 'swapping': -math.inf}
+        self.swapout_sample = None  # (bytes written to swap since boot, monotonic time) at the last check
 
     @property
     def over_limit(self):
@@ -298,18 +310,24 @@ class Watchdog:
             f'Mac low disk: {free_bytes / 1024**3:.1f} GiB free',
             f'{DISK_VOLUME} has {free_bytes / 1024**3:.1f} GiB available (threshold: {DISK_MIN_FREE_BYTES / 1024**3:.0f} GiB).',
         )
+        sample, previous = (swapout_bytes(), time.monotonic()), self.swapout_sample
+        self.swapout_sample = sample
+        rate = ((sample[0] - previous[0]) / (sample[1] - previous[1]) * 60
+                if previous and sample[1] > previous[1] else 0)
         swap_bytes = swap_used_bytes()
         self._maybe_alert(
-            'high-swap',
-            swap_bytes >= SWAP_MAX_USED_BYTES,
-            f'Mac high swap: {swap_bytes / 1024**3:.1f} GiB used',
-            f'macOS swap usage reached {swap_bytes / 1024**3:.1f} GiB (threshold: {SWAP_MAX_USED_BYTES / 1024**3:.0f} GiB).',
+            'swapping',
+            rate >= SWAPOUT_MAX_BYTES_PER_MINUTE,
+            f'Mac swapping: {rate / 1024**3:.1f} GiB a minute written to swap',
+            f'macOS wrote {rate / 1024**3:.1f} GiB a minute to swap on consecutive checks '
+            f'(threshold: {SWAPOUT_MAX_BYTES_PER_MINUTE / 1024**2:.0f} MiB a minute); '
+            f'{swap_bytes / 1024**3:.1f} GiB of swap is in use.',
         )
 
 
 def main():
     watchdog = Watchdog()
-    log('watching fseventsd, bzserv, PerfPowerServices, simulator logd, T3 device hub, disk, and swap every 60 '
+    log('watching fseventsd, bzserv, PerfPowerServices, simulator logd, T3 device hub, disk, and swapping every 60 '
         'seconds; 2 GiB memory limit, two checks (PerfPowerServices also 50% CPU, five checks), 600-second cooldown')
     while True:
         for guard in (watchdog.fseventsd, watchdog.bzserv, watchdog.perfpowerservices, watchdog.simulator_logd,

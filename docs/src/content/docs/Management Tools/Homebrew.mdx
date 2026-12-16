@@ -42,7 +42,7 @@ T3 Code's device hub, the Node server behind its Device panel, gets the same mem
 
 `system/com.apple.PerfPowerServices` gets the same memory check and a CPU check: the CPU time it used between checks, read from `ps`, as a share of one core. Five consecutive checks at or above 50% of a core trigger SIGTERM after the same launchd PID, root ownership and `/usr/libexec/PerfPowerServices` path checks, with the same 600-second spacing. The first check after a new PID only takes the baseline. One instance spun at 57–183% CPU for two days, polling CoreLocation about once a second.
 
-When `/etc/mac-alerts.env` (untracked, `0600`) sets `COWTAIL_URL` and `COWTAIL_TOKEN`, the same loop posts a Cowtail alert after two consecutive checks with less than 100 GiB free on `/System/Volumes/Data` or 6 GiB or more swap used, with a 6-hour cooldown per alert kind.
+When `/etc/mac-alerts.env` (untracked, `0600`) sets `COWTAIL_URL` and `COWTAIL_TOKEN`, the same loop posts a Cowtail alert after two consecutive checks with less than 100 GiB free on `/System/Volumes/Data`, or with macOS writing 512 MiB or more a minute to swap (the `Swapouts` count from `vm_stat`), with a 6-hour cooldown per alert kind. Swap in use is not a signal: macOS leaves idle pages in swap long after the pressure that put them there, so the alert watches what is written now.
 
 This replaces the earlier warning-only watchdog, so recovery does not depend on a retained event-table warning. It is automatic recovery from excessive memory use, not a patch to Apple's daemon. Run its policy and measurement tests with `python3 -m unittest discover -s tests -p 'test_fseventsd_watchdog.py'`.
 

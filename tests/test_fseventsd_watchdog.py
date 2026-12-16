@@ -29,6 +29,7 @@ class WatchdogTests(unittest.TestCase):
         self.cpu_times = {}
         self.swap_summary = 'total = 3072.00M  used = 1500.00M  free = 1572.00M  (encrypted)\n'
         self.free_bytes = 250 * 1024**3
+        self.swapouts = 0  # pages
         self.now = 1000
         self.processes = {501: '0 /usr/libexec/logd'}
         self.sizes = {self.perf_pid: '17M'}
@@ -56,6 +57,9 @@ class WatchdogTests(unittest.TestCase):
         elif args[0] == '/usr/bin/vmmap':
             size = self.sizes.get(int(args[2]), self.size)
             text = f'Physical footprint: {size}\nPhysical footprint (peak): 99G\n'
+        elif args[0] == '/usr/bin/vm_stat':
+            text = (f'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nSwapins:  5.\n'
+                    f'Swapouts:  {self.swapouts}.\n')
         elif args[0] == '/usr/sbin/sysctl':
             text = self.swap_summary
         elif args[:2] == ('/bin/ps', '-Ao'):
@@ -223,18 +227,24 @@ class WatchdogTests(unittest.TestCase):
             guard = watchdog.Watchdog(alerts_env_path=str(env_file))
             self.free_bytes = 50 * 1024**3
             self.swap_summary = 'total = 8192.00M  used = 7168.00M  free = 1024.00M  (encrypted)\n'
+            def check(swapout_mib):  # one 60-second check that wrote this much to swap
+                self.now += 60
+                self.swapouts += swapout_mib * 1024**2 // 16384
+                guard.poll_resources()
             with patch.object(watchdog, 'post_cowtail_alert') as post:
-                guard.poll_resources()
-                post.assert_not_called()
-                guard.poll_resources()
+                for _ in range(3):
+                    check(0)  # swap in use, but nothing written to it: no swapping alert
+                self.assertEqual([c.args[2] for c in post.call_args_list], ['Mac low disk: 50.0 GiB free'])
+                check(511)
+                check(512)
+                self.assertEqual(post.call_count, 1)
+                check(600)
                 self.assertEqual(post.call_count, 2)
-                self.assertIn('low disk', post.call_args_list[0].args[2].lower())
-                self.assertIn('high swap', post.call_args_list[1].args[2].lower())
-                self.now += 600
-                guard.poll_resources()
+                self.assertIn('swapping', post.call_args_list[1].args[2].lower())
+                check(600)
                 self.assertEqual(post.call_count, 2)
-                self.now += watchdog.ALERT_COOLDOWN_SECONDS
-                guard.poll_resources()
+                for _ in range(watchdog.ALERT_COOLDOWN_SECONDS // 60 - 1):
+                    check(600)
                 self.assertEqual(post.call_count, 4)
 
     def test_failed_check_breaks_consecutive_measurements(self):
