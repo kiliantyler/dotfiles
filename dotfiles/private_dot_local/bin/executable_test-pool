@@ -1,0 +1,792 @@
+#!/opt/homebrew/opt/python@3.14/bin/python3.14 -IS
+"""One queue for local agents' Apple builds and tests, shared by every checkout on this Mac.
+
+Called as xcodebuild, xcrun or swift (links in ~/.local/agent-bin, which only agent shells put on PATH), it sorts
+the command into a class, waits its turn, then execs the real tool. The tool keeps this process's PID, arguments,
+working directory, I/O, exit status and signals. Probes (`-version`, `simctl`, `xcresulttool`, ...) exec at once.
+Called as test-pool, it shows and tunes the queue: status, queue, config, doctor.
+"""
+import fcntl
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser('~')
+STATE_DIR = os.path.join(HOME, '.local/state/test-pool')
+DEFAULTS = {'enabled': True, 'outside': True, 'simlock': True, 'build': 1, 'sim': 2, 'swift': 2, 'total': 3,
+            'warn_total': 2, 'critical_total': 1, 'hold_seconds': 120}
+CLASSES = ('build', 'sim', 'swift', 'leased')  # leased: tests on a Simlock lease; Simlock caps those devices
+NESTED = 'TEST_POOL_JOB'  # set for the real tool, so its own xcrun/swift/xcodebuild calls are not queued again
+POLL = 0.5
+REPORT_EVERY = 30
+SIMLOCK_RETRY = 5  # seconds between lease requests after Simlock timed one out
+CATALOG_SECONDS = 600
+GRANT_DAYS = 30
+ORIGINAL_SIGNALS = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+
+# xcodebuild
+ACTIONS = {'build', 'build-for-testing', 'analyze', 'archive', 'test', 'test-without-building', 'install',
+           'installsrc', 'clean', 'docbuild'}
+BUILD_ACTIONS = ACTIONS - {'test-without-building', 'clean'}
+PROBES = {'-version', '-showsdks', '-showBuildSettings', '-showBuildSettingsForIndex', '-showdestinations',
+          '-showTestPlans', '-list', '-usage', '-help', '-h', '-license', '-checkFirstLaunchStatus', '-runFirstLaunch',
+          '-resolvePackageDependencies', '-exportArchive', '-create-xcframework', '-downloadPlatform',
+          '-downloadAllPlatforms', '-importPlatform', '-showComponent', '-exportLocalizations',
+          '-importLocalizations', '-exportNotarizedApp', '-find-executable', '-find-library'}
+# Options whose next word is a value, so a scheme named `test` is not read as the test action.
+VALUE_OPTIONS = {'-project', '-workspace', '-scheme', '-target', '-configuration', '-sdk', '-arch', '-destination',
+                 '-destination-timeout', '-derivedDataPath', '-resultBundlePath', '-resultBundleVersion',
+                 '-resultStreamPath', '-xctestrun', '-testPlan', '-jobs', '-toolchain', '-xcconfig',
+                 '-test-iterations', '-default-test-execution-time-allowance',
+                 '-maximum-test-execution-time-allowance', '-test-timeouts-enabled', '-parallel-testing-enabled',
+                 '-parallel-testing-worker-count', '-maximum-parallel-testing-workers',
+                 '-maximum-concurrent-test-device-destinations', '-maximum-concurrent-test-simulator-destinations',
+                 '-enableCodeCoverage', '-enableAddressSanitizer', '-enableThreadSanitizer',
+                 '-enableUndefinedBehaviorSanitizer', '-testLanguage', '-testRegion', '-collect-test-diagnostics',
+                 '-clonedSourcePackagesDirPath', '-packageCachePath', '-archivePath', '-exportPath',
+                 '-exportOptionsPlist', '-only-testing', '-skip-testing', '-only-test-configuration',
+                 '-skip-test-configuration', '-testProductsPath', '-localizationPath', '-exportLanguage',
+                 '-authenticationKeyPath', '-authenticationKeyID', '-authenticationKeyIssuerID', '-scmProvider',
+                 '-defaultPackageRegistryURL', '-packageAuthorizationProvider', '-buildVersion'}
+# xcrun
+XCRUN_VALUE_OPTIONS = {'-sdk', '--sdk', '-toolchain', '--toolchain'}
+XCRUN_PROBES = {'-f', '--find', '-k', '--kill-cache', '--version', '-h', '--help', '--show-sdk-path',
+                '--show-sdk-version', '--show-sdk-build-version', '--show-sdk-platform-path',
+                '--show-sdk-platform-version'}
+# swift
+SWIFT_PROBES = {'--help', '-h', '--version', '-version', '--show-bin-path', '--show-codecov-path'}
+EXTERNAL_COMMANDS = {'xcodebuild', 'swift-build'}
+RUNTIME_PREFIX = {'iOS': 'iOS-', 'watchOS': 'watchOS-', 'tvOS': 'tvOS-', 'visionOS': 'xrOS-', 'xrOS': 'xrOS-'}
+
+
+def say(message):
+    print(f'test-pool: {message}', file=sys.stderr, flush=True)
+
+
+# --- classification: which slots a command needs, or None to run it at once ---------------------------------------
+
+def classify(tool, args):
+    if tool == 'xcodebuild':
+        return classify_xcodebuild(args)
+    if tool == 'swift':
+        return classify_swift(args, 'swift')
+    if tool == 'xcrun':
+        i = 0
+        while i < len(args) and args[i].startswith('-'):
+            if args[i] in XCRUN_PROBES or args[i].startswith('--show-'):
+                return None
+            i += 2 if args[i] in XCRUN_VALUE_OPTIONS else 1
+        inner, rest = (args[i], args[i + 1:]) if i < len(args) else ('', [])
+        need = (classify_xcodebuild(rest) if inner == 'xcodebuild'
+                else classify_swift(rest, 'swift') if inner == 'swift' else None)
+        if need:
+            need['label'] = 'xcrun ' + need['label']
+        return need
+    return None
+
+
+def classify_swift(args, label):
+    if any(a in SWIFT_PROBES for a in args):
+        return None
+    sub = next((a for a in args if not a.startswith('-')), '')
+    # ponytail: `swift run` and the rest pass through; `run` can start a long-lived server that would pin a slot.
+    if sub == 'test':
+        return {'label': f'{label} test', 'classes': {'swift': 1}, 'destinations': [], 'hold': False}
+    if sub == 'build':
+        return {'label': f'{label} build', 'classes': {'build': 1}, 'destinations': [], 'hold': False}
+    return None
+
+
+def classify_xcodebuild(args):
+    actions, destinations, previous = [], [], ''
+    for arg in args:
+        if arg in PROBES:
+            return None
+        if previous == '-destination':
+            destinations.append(arg)
+        elif arg in ACTIONS and previous not in VALUE_OPTIONS:
+            actions.append(arg)
+        previous = arg
+    actions = actions or ['build']  # xcodebuild's default action
+    classes = {}
+    if any(a in BUILD_ACTIONS for a in actions):
+        classes['build'] = 1
+    if 'test' in actions or 'test-without-building' in actions:
+        classes['sim'] = 1
+    if not classes:  # clean alone
+        return None
+    sims = [d for d in map(parse_destination, destinations) if d]
+    # A build for testing on a simulator keeps that simulator's slot for its caller's test phase, so a guarded
+    # launch that times its runner from spawn never waits in the queue (Talaria's xctest-launch).
+    hold = actions == ['build-for-testing'] and bool(sims)
+    if hold:
+        classes['sim'] = 1
+    return {'label': 'xcodebuild ' + ' '.join(actions), 'classes': classes, 'destinations': sims, 'hold': hold,
+            'destination_count': len(destinations)}
+
+
+def parse_destination(text):
+    """A concrete simulator in an -destination value, as {'platform', 'id' or 'name', 'OS'}; None otherwise."""
+    fields = dict(part.split('=', 1) for part in text.split(',') if '=' in part)
+    platform = fields.get('platform', '')
+    if not platform.endswith(' Simulator') or not (fields.get('id') or fields.get('name')):
+        return None
+    return {'platform': platform.split()[0], 'id': fields.get('id'), 'name': fields.get('name'), 'OS': fields.get('OS')}
+
+
+def resolve_devices(destinations):
+    """Device keys: a UDID, or every UDID a name could pick, so `name=` and `id=` for one simulator collide."""
+    keys, listing = [], None
+    for d in destinations:
+        if d['id']:
+            keys.append(d['id'].upper())
+            continue
+        if listing is None:
+            listing = simulator_listing()
+        prefix = RUNTIME_PREFIX.get(d['platform'], d['platform'] + '-')
+        runtimes = {}
+        for runtime, devices in listing.items():
+            tail = runtime.rsplit('.', 1)[-1]
+            if tail.startswith(prefix):
+                matches = [x['udid'].upper() for x in devices if x.get('name') == d['name']]
+                if matches:
+                    runtimes[tuple(int(n) for n in tail[len(prefix):].split('-') if n.isdigit())] = matches
+        if d['OS'] == 'latest' and runtimes:
+            runtimes = {max(runtimes): runtimes[max(runtimes)]}
+        elif d['OS']:
+            wanted = version(d['OS'])
+            runtimes = {v: m for v, m in runtimes.items() if v[:len(wanted)] == wanted}
+        found = sorted({u for m in runtimes.values() for u in m})
+        # ponytail: an unresolvable name locks by name; it cannot collide with the same device given by UDID.
+        keys.extend(found or ['name:' + d['name']])
+    return sorted(set(keys))
+
+
+def simulator_listing():
+    try:
+        out = subprocess.run([real_tool('xcrun'), 'simctl', 'list', 'devices', 'available', '--json'],
+                             capture_output=True, text=True, timeout=60)
+        return json.loads(out.stdout).get('devices', {})
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+# --- Simlock: the shared simulator pool T3's Device panel also leases from ----------------------------------------
+
+def simlock_up():
+    """Whether Simlock's local daemon already listens. Asking a stopped Simlock anything could start it."""
+    home = os.environ.get('SIMLOCK_HOME') or os.path.join(HOME, '.simlock')
+    try:
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(1)
+            probe.connect(os.path.join(home, 'daemon.sock'))
+        return True
+    except OSError:
+        return False
+
+
+def simlock_status():
+    """Simlock's leases and running simulators, when its daemon is up."""
+    if not simlock_up():
+        return None
+    try:
+        data = json.loads(subprocess.run(['simlock', 'status', '--json'], capture_output=True, text=True,
+                                         timeout=15).stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {'error': 'simlock status --json failed'}
+    ios = data.get('capacity', {}).get('ios', {})
+    return {'leases': len(data.get('leases', [])), 'running': ios.get('running'),
+            'maxRunning': ios.get('maxRunning'), 'queueDepth': data.get('queueDepth')}
+
+
+def version(text):
+    return tuple(int(n) for n in text.split('.') if n.isdigit())
+
+
+def simlock_catalog():
+    """{model: [runtime, ...]} Simlock can lease for iOS, cached for CATALOG_SECONDS."""
+    path = os.path.join(STATE_DIR, 'simlock-catalog.json')
+    try:
+        if time.time() - os.path.getmtime(path) < CATALOG_SECONDS:
+            with open(path) as f:
+                return json.load(f)
+    except (OSError, ValueError):
+        pass
+    try:
+        data = json.loads(subprocess.run(['simlock', '--local', 'catalog', '--platform', 'ios', '--json'],
+                                         capture_output=True, text=True, timeout=60).stdout)
+        models = next(p for p in data['platforms'] if p['platform'] == 'ios')['modelRuntimes']
+    except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError):
+        say('could not read Simlock\'s catalog; this command keeps its own destination')
+        return {}
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    temporary = f'{path}.{os.getpid()}'  # wrappers starting together each write their own, then one wins
+    with open(temporary, 'w') as f:
+        json.dump(models, f)
+    os.replace(temporary, path)
+    return models
+
+
+def simlock_target(need, args, config):
+    """(model, runtime) to lease from Simlock for this command, or None to keep the command's own destination.
+
+    Only one named iOS simulator qualifies, or the UDID of a device this queue leased before (a focused rerun
+    from an earlier result bundle): Simlock retired it, so the rerun leases the same model and runtime again.
+    Any other UDID, a custom device set, several or other destinations keep the command as written.
+    """
+    if (not config['simlock'] or need.get('destination_count') != 1 or len(need['destinations']) != 1
+            or any(a.startswith('-DVTSimulatorSetLocation') for a in args)):
+        return None
+    d = need['destinations'][0]
+    if d['platform'] != 'iOS':
+        return None
+    if d['id']:
+        with Locked() as state:
+            known = state.get('grants', {}).get(d['id'].upper())
+        if not known:
+            return None
+        model, wanted = known[0], known[1]
+    else:
+        model, wanted = d['name'], d['OS']
+    if not simlock_up():
+        return None
+    runtimes = simlock_catalog().get(model, [])
+    if wanted and wanted != 'latest':
+        runtimes = [r for r in runtimes if version(r)[:len(version(wanted))] == version(wanted)]
+    return (model, max(runtimes, key=version)) if runtimes else None
+
+
+class Lease:
+    """One `simlock lease` holder. It stays running, bound to this PID: when the tool this process becomes exits,
+    or this process dies first, Simlock releases the device."""
+
+    def __init__(self):
+        self.cli = None
+
+    def request(self, model, runtime, label, pid):
+        os.makedirs(os.path.join(STATE_DIR, 'leases'), mode=0o700, exist_ok=True)
+        grant, errors = (os.path.join(STATE_DIR, 'leases', f'{pid}.{n}') for n in ('grant', 'err'))
+        started, reported = time.time(), 0
+        while True:
+            # Files, not pipes: the holder outlives this process's exec and must never write into a closed pipe.
+            with open(grant, 'w') as out, open(errors, 'w') as err:
+                self.cli = subprocess.Popen(['simlock', '--local', 'lease', '--platform', 'ios', '--device', model,
+                                             '--os', runtime, '--bind-pid', str(pid), '--label', label],
+                                            stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+            while self.cli.poll() is None:
+                with open(grant) as f:
+                    line = f.readline()
+                if line.endswith('\n'):
+                    for path in (grant, errors):
+                        os.unlink(path)
+                    return json.loads(line)
+                waited = time.time() - started
+                if waited >= reported:
+                    say(f'{label.removeprefix("test-pool ")} waits for a Simlock {model} ({runtime}) lease '
+                        f'({int(waited)}s); see test-pool status')
+                    reported += REPORT_EVERY
+                time.sleep(0.1)
+            code = self.cli.returncode
+            try:
+                with open(errors) as f:
+                    error = json.loads(f.read().strip().splitlines()[-1])['error']['code']
+            except (OSError, ValueError, KeyError, IndexError):
+                error = f'exit {code}'
+            if code in (10, 13):  # timed out in Simlock's queue, or this agent already holds its share of leases
+                say(f'Simlock answered {error}; asking again in {SIMLOCK_RETRY}s')
+                time.sleep(SIMLOCK_RETRY)
+                continue
+            for path in (grant, errors):
+                os.unlink(path)
+            # Never fall back to the default device set: that would bypass the capacity T3 shares.
+            sys.exit(f'test-pool: Simlock refused a {model} ({runtime}) lease: {error}. Set '
+                     '`test-pool config simlock false` to keep named destinations on the default device set.')
+
+    def cancel(self):
+        if self.cli and self.cli.poll() is None:
+            self.cli.terminate()
+            try:
+                self.cli.wait(30)
+            except subprocess.TimeoutExpired:
+                self.cli.kill()
+
+
+def use_grant(args, grant):
+    """args with the leased simulator as the destination and Simlock's device set, when it has its own."""
+    args = list(args)
+    i = args.index('-destination')
+    args[i + 1] = f'platform=iOS Simulator,id={grant["device"]["address"]}'
+    device_set = grant.get('environment', {}).get('SIMLOCK_IOS_DEVICE_SET')
+    return args + ([f'-DVTSimulatorSetLocation={device_set}'] if device_set else [])
+
+
+# --- processes -----------------------------------------------------------------------------------------------------
+
+def processes(state, *extra):
+    """{pid: (ppid, pgid, start, command)}, with the start time only for PIDs the queue tracks.
+
+    A PID with its start time identifies a process across PID reuse. Start times come from a second, narrow ps:
+    `lstart` for every process on a busy Mac takes seconds.
+    """
+    out = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,pgid=,comm='], capture_output=True, text=True).stdout
+    table = {}
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4:
+            table[int(parts[0])] = [int(parts[1]), int(parts[2]), None, os.path.basename(parts[3].strip())]
+    tracked = {o[0] for j in state['jobs'] for o in j['owners'] + [j.get('parent') or [0]]}
+    tracked = sorted(p for p in tracked.union(extra) if p in table)
+    if tracked:
+        out = subprocess.run(['/bin/ps', '-o', 'pid=,lstart=', '-p', ','.join(map(str, tracked))],
+                             capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and int(parts[0]) in table:
+                table[int(parts[0])][2] = parts[1].strip()
+    return table
+
+
+def external(state, procs):
+    """Builds and tests outside the queue (ordinary shells, absolute paths, other tools), as {pid, label, counted}.
+
+    Compiling work counts toward the combined budget. Test runs outside it only show: T3's agent-device and other
+    device sessions keep `xcodebuild test-without-building` open for hours while idle.
+    """
+    owners = {o[0] for j in state['jobs'] for o in j['owners']}
+    found = [pid for pid, p in procs.items() if p[3] in EXTERNAL_COMMANDS
+             and not owners.intersection(ancestors(pid, procs))]
+    xcodebuilds = [pid for pid in found if procs[pid][3] == 'xcodebuild']
+    lines = {}
+    if xcodebuilds:
+        out = subprocess.run(['/bin/ps', '-ww', '-o', 'pid=,args=', '-p', ','.join(map(str, xcodebuilds))],
+                             capture_output=True, text=True).stdout
+        lines = {int(line.split(None, 1)[0]): line.split()[2:] for line in out.splitlines() if line.strip()}
+    rows = []
+    for pid in sorted(found):
+        need = (classify_xcodebuild(lines.get(pid, [])) if procs[pid][3] == 'xcodebuild'
+                else {'label': procs[pid][3], 'classes': {'build': 1}})
+        if need:
+            rows.append({'pid': pid, 'label': need['label'], 'counted': 'build' in need['classes']})
+    return rows
+
+
+def identity(pid, procs):
+    return [pid, procs[pid][2]] if pid in procs else None
+
+
+def alive(ident, procs):
+    return bool(ident) and ident[0] in procs and procs[ident[0]][2] == ident[1]
+
+
+def ancestors(pid, procs):
+    """PIDs from pid up to launchd, pid included."""
+    chain = []
+    while pid in procs and pid not in chain and pid > 1:
+        chain.append(pid)
+        pid = procs[pid][0]
+    return chain
+
+
+def leased_by_other(udid, owner_pid, procs):
+    """Whether the shared simulator pool protocol (/tmp/ios-simulator-pool-$EUID) leases udid to another job."""
+    leases = os.path.join(os.environ.get('IOS_SIMULATOR_POOL_DIR') or f'/tmp/ios-simulator-pool-{os.geteuid()}',
+                          'leases')
+    try:
+        with open(os.path.join(leases, udid + '.lock')) as f:
+            holder = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return False
+    if holder > 0 and holder in procs:  # ps lists PID 0, the kernel; an empty lease file is no holder
+        return holder not in ancestors(owner_pid, procs)  # our own caller's lease is not a second job
+    try:
+        with open(os.path.join(leases, udid + '.pgid')) as f:
+            group = int(f.read().strip())
+    except (OSError, ValueError):
+        return False
+    mine = procs.get(owner_pid, (0, 0))[1]
+    return group != mine and any(p[1] == group for p in procs.values())
+
+
+# --- shared state --------------------------------------------------------------------------------------------------
+
+class Locked:
+    """The state file, read and written under one exclusive lock."""
+
+    def __enter__(self):
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        self.lock = open(os.path.join(STATE_DIR, 'lock'), 'a')
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        try:
+            with open(os.path.join(STATE_DIR, 'state.json')) as f:
+                self.state = json.load(f)
+        except (OSError, ValueError):
+            self.state = {'seq': 0, 'jobs': []}
+        return self.state
+
+    def __exit__(self, *exc):
+        path = os.path.join(STATE_DIR, 'state.json')
+        with open(path + '.tmp', 'w') as f:
+            json.dump(self.state, f)
+        os.replace(path + '.tmp', path)
+        self.lock.close()
+
+
+def load_config():
+    config = dict(DEFAULTS)
+    try:
+        with open(os.path.join(STATE_DIR, 'config.json')) as f:
+            config.update({k: v for k, v in json.load(f).items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return config
+
+
+def pressure_level():
+    """1 normal, 2 warn, 4 critical (kern.memorystatus_vm_pressure_level)."""
+    try:
+        out = subprocess.run(['sysctl', '-n', 'kern.memorystatus_vm_pressure_level'],
+                             capture_output=True, text=True, timeout=5).stdout
+        return int(out.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 1
+
+
+def prune(state, procs, config, now):
+    """Drop jobs whose processes are gone. A live workload, even one whose caller died, keeps its slot."""
+    kept = []
+    for job in state['jobs']:
+        job['owners'] = [o for o in job['owners'] if alive(o, procs)]
+        if job['owners']:
+            job['idle_since'] = None
+            kept.append(job)
+        elif job.get('parent') and alive(job['parent'], procs):
+            job['idle_since'] = job.get('idle_since') or now
+            if now - job['idle_since'] < config['hold_seconds']:
+                kept.append(job)
+    state['jobs'] = kept
+
+
+def units(job):
+    return sum(job['classes'].values())
+
+
+def limits(config):
+    level = pressure_level()
+    total = config['total']
+    if level >= 4:
+        total = min(total, config['critical_total'])
+    elif level >= 2:
+        total = min(total, config['warn_total'])
+    return total, level
+
+
+def admissible(state, mine, procs, config):
+    """None when job `mine` may start now, else what it waits for.
+
+    Waiters go in arrival order. A job that cannot start reserves what it lacks from everyone behind it, so a job
+    can only be overtaken by work that needs none of its missing slots or devices: no starvation, and no
+    head-of-line blocking of unrelated classes. An idle class or budget always admits, so one oversized job runs.
+    """
+    total, level = limits(config)
+    running = [j for j in state['jobs'] if j['state'] == 'running']
+    used = {c: sum(j['classes'].get(c, 0) for j in running) for c in CLASSES}
+    used_total = sum(units(j) for j in running)
+    # Outside builds shrink the budget but never close it: with no agent job running, the next one starts.
+    outside = min(sum(p['counted'] for p in external(state, procs)), total - 1) if config['outside'] else 0
+    devices = {d for j in running for d in j['devices']}
+    blocked, blocked_devices, total_blocked = set(), set(), False
+    for job in sorted((j for j in state['jobs'] if j['state'] == 'waiting'), key=lambda j: j['id']):
+        missing = [c for c, n in job['classes'].items()
+                   if c in blocked or (used[c] and used[c] + n > config.get(c, float('inf')))]
+        over_total = total_blocked or (used_total and used_total + outside + units(job) > total)
+        taken = [d for d in job['devices'] if d in devices or d in blocked_devices
+                 or leased_by_other(d, job['owners'][0][0], procs)]
+        if job is mine:
+            if missing:
+                return f'a {missing[0]} slot'
+            if over_total:
+                return 'the combined budget' + (' (memory pressure)' if level >= 2 else '')
+            if taken:
+                return 'simulator ' + taken[0]
+            return None
+        if missing or over_total or taken:
+            blocked.update(missing)
+            blocked_devices.update(job['devices'])
+            total_blocked = total_blocked or bool(over_total)
+        else:  # it starts at its next look; count it as started
+            for c, n in job['classes'].items():
+                used[c] += n
+            used_total += units(job)
+            devices.update(job['devices'])
+    return 'its turn'
+
+
+def adopt_hold(state, need, me, devices, procs):
+    """Run a lone simulator job inside a slot its caller's build for testing kept. True when adopted."""
+    if need['classes'] != {'sim': 1} or len(devices) > 1:
+        return False
+    chain = set(ancestors(me[0], procs)[1:])
+    others = {d for j in state['jobs'] if j['state'] == 'running' for d in j['devices']}
+    for job in state['jobs']:
+        parent = job.get('parent')
+        if not parent or job['owners'] or parent[0] not in chain or not alive(parent, procs):
+            continue
+        free = all(d in job['devices'] or (d not in others and not leased_by_other(d, me[0], procs))
+                   for d in devices)
+        if free:
+            job.update(owners=[me], devices=devices, label=need['label'], idle_since=None)
+            return True
+    return False
+
+
+# --- the wrapper ---------------------------------------------------------------------------------------------------
+
+def real_tool(tool):
+    """The next `tool` on PATH that is not this script."""
+    me = os.path.realpath(__file__)
+    for directory in os.environ.get('PATH', '').split(':'):
+        candidate = os.path.join(directory or '.', tool)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK) and os.path.realpath(candidate) != me:
+            return candidate
+    sys.exit(f'test-pool: no {tool} on PATH besides the agent wrapper')
+
+
+def exec_real(tool, args, job=None, extra_env=None):
+    real = real_tool(tool)
+    env = dict(os.environ, **{k: str(v) for k, v in (extra_env or {}).items()})
+    if job is not None:
+        env[NESTED] = str(job)
+    # Python ignores SIGPIPE and SIGXFSZ and catches SIGINT; give the tool the dispositions a shell would.
+    for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(sig, signal.SIG_DFL)
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+    for sig, handler in ORIGINAL_SIGNALS.items():
+        signal.signal(sig, handler)
+    os.execve(real, [real, *args], env)
+
+
+class Cancelled(Exception):
+    pass
+
+
+def on_signal(sig, _frame):
+    raise Cancelled(sig)
+
+
+def wrap(tool, args):
+    need = None if os.environ.get(NESTED) else classify(tool, args)
+    if not need:
+        exec_real(tool, args)
+    config = load_config()
+    if not config['enabled']:
+        exec_real(tool, args)
+    need['hold'] = need['hold'] and os.getppid() > 1
+    for sig, handler in ORIGINAL_SIGNALS.items():
+        if handler is not signal.SIG_IGN:
+            signal.signal(sig, on_signal)
+    pid, queued, job_id, reported, lease, grant = os.getpid(), time.time(), None, 0, Lease(), None
+    try:
+        target = simlock_target(need, args, config) if 'sim' in need['classes'] else None
+        if target:
+            # Simlock owns the simulator. A build for testing only builds: its test phase leases on its own.
+            del need['classes']['sim']
+            if need['hold']:
+                need['hold'] = False
+                target = None
+            else:
+                need['classes']['leased'] = 1
+        devices = [] if target else resolve_devices(need['destinations'])
+        if 'sim' in need['classes'] and not need['hold']:
+            need['classes']['sim'] = max(1, len(devices))
+        if target:
+            # Lease first, holding nothing of this queue: a job waiting on Simlock never blocks a build, and a
+            # running job here never waits on Simlock, so the two queues cannot wait on each other in a cycle.
+            with Locked() as state:
+                procs = processes(state, pid)
+                state['seq'] += 1
+                job_id = state['seq']
+                state['jobs'].append({'id': job_id, 'state': 'leasing', 'owners': [identity(pid, procs)],
+                                      'parent': None, 'idle_since': None, 'classes': need['classes'],
+                                      'devices': [f'simlock:{target[0]} ({target[1]})'], 'label': need['label'],
+                                      'cwd': os.getcwd(), 'queued': queued, 'started': None})
+            grant = lease.request(*target, f'test-pool #{job_id} {need["label"]}', pid)
+            address = grant['device']['address'].upper()
+            args = use_grant(args, grant)
+            with Locked() as state:
+                now = time.time()
+                grants = {u: g for u, g in state.get('grants', {}).items() if now - g[2] < GRANT_DAYS * 86400}
+                grants[address] = [target[0], target[1], now]
+                state['grants'] = grants
+                job = next(j for j in state['jobs'] if j['id'] == job_id)
+                job.update(state='waiting', devices=[address])
+        while True:
+            with Locked() as state:
+                procs, now = processes(state, pid, os.getppid()), time.time()
+                me = identity(pid, procs)
+                prune(state, procs, config, now)
+                if job_id is None:
+                    if adopt_hold(state, need, me, devices, procs):
+                        job_id = 'held'
+                        break
+                    state['seq'] += 1
+                    job_id = state['seq']
+                    state['jobs'].append({'id': job_id, 'state': 'waiting', 'owners': [me], 'parent': None,
+                                          'idle_since': None, 'classes': need['classes'], 'devices': devices,
+                                          'label': need['label'], 'cwd': os.getcwd(), 'queued': queued,
+                                          'started': None})
+                job = next(j for j in state['jobs'] if j['id'] == job_id)
+                reason = admissible(state, job, procs, config)
+                if reason is None:
+                    job.update(state='running', started=now)
+                    if need['hold']:
+                        job['classes'], job['devices'] = {'build': 1}, []
+                        state['seq'] += 1
+                        state['jobs'].append({'id': state['seq'], 'state': 'running', 'owners': [me],
+                                              'parent': identity(os.getppid(), procs), 'idle_since': None,
+                                              'classes': {'sim': 1}, 'devices': devices,
+                                              'label': f'simulator kept for #{job_id}', 'cwd': os.getcwd(),
+                                              'queued': queued, 'started': now})
+                    break
+            waited = time.time() - queued
+            if waited >= reported:
+                say(f'#{job_id} {need["label"]} waits for {reason} ({int(waited)}s); see test-pool status')
+                reported += REPORT_EVERY
+            time.sleep(POLL)
+    except (Cancelled, KeyboardInterrupt) as stop:
+        sig = stop.args[0] if isinstance(stop, Cancelled) else signal.SIGINT
+        lease.cancel()
+        if job_id not in (None, 'held'):
+            with Locked() as state:
+                state['jobs'] = [j for j in state['jobs'] if j['id'] != job_id]
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(pid, sig)
+        sys.exit(128 + sig)
+    if reported:
+        say(f'#{job_id} started after {int(time.time() - queued)}s')
+    exec_real(tool, args, job_id, grant and grant.get('environment'))
+
+
+# --- test-pool -----------------------------------------------------------------------------------------------------
+
+def snapshot():
+    config = load_config()
+    with Locked() as state:
+        procs, now = processes(state), time.time()
+        prune(state, procs, config, now)
+        jobs = [dict(j, pid=j['owners'][0][0] if j['owners'] else None) for j in state['jobs']]
+        outside = external(state, procs)
+    total, level = limits(config)
+    return config, total, level, jobs, outside, simlock_status(), now
+
+
+def show(waiting_only, as_json):
+    config, total, level, jobs, outside, simlock, now = snapshot()
+    if waiting_only:
+        jobs = [j for j in jobs if j['state'] == 'waiting']
+    fields = ('id', 'state', 'label', 'classes', 'devices', 'pid', 'cwd', 'queued', 'started')
+    rows = [{k: j[k] for k in fields} for j in jobs]
+    if as_json:
+        print(json.dumps(rows if waiting_only else {'config': config, 'total': total, 'pressure': level,
+                                                    'jobs': rows, 'external': outside, 'simlock': simlock},
+                         indent=2))
+        return
+    if not waiting_only:
+        running = [j for j in jobs if j['state'] == 'running']
+        use = ', '.join(f'{c} {sum(j["classes"].get(c, 0) for j in running)}' + (f'/{config[c]}' if c in config else '')
+                        for c in CLASSES)
+        pressure = {1: 'normal', 2: 'warn', 4: 'critical'}.get(level, str(level))
+        print(f'{"enabled" if config["enabled"] else "DISABLED"}; {use}; '
+              f'total {sum(units(j) for j in running)}/{total} (memory pressure {pressure})')
+        for p in outside:
+            counts = 'counts toward the total' if p['counted'] and config['outside'] else 'not counted'
+            print(f'outside the queue: {p["label"]} pid {p["pid"]} ({counts})')
+        if simlock:
+            print(f'simlock: {simlock.get("error") or ""}' if 'error' in simlock else
+                  f'simlock: {simlock["leases"]} lease(s), {simlock["running"]}/{simlock["maxRunning"]} iOS '
+                  f'simulators running, {simlock["queueDepth"]} waiting (its own queue; not counted here)')
+    for j in jobs:
+        since = now - (j['started'] or j['queued'])
+        print(f'#{j["id"]:<4} {j["state"]:<8} {int(since // 60)}m{int(since % 60):02d}s  {j["label"]}  '
+              f'[{" ".join(j["classes"])}{" " + " ".join(j["devices"]) if j["devices"] else ""}]  '
+              f'pid {j["pid"] or "-"}  {j["cwd"]}')
+
+
+def configure(args):
+    path = os.path.join(STATE_DIR, 'config.json')
+    try:
+        with open(path) as f:
+            overrides = json.load(f)
+    except (OSError, ValueError):
+        overrides = {}
+    if args:
+        if len(args) != 2 or args[0] not in DEFAULTS:
+            sys.exit(f'usage: test-pool config [KEY VALUE|KEY default]; keys: {", ".join(DEFAULTS)}')
+        key, value = args
+        boolean = isinstance(DEFAULTS[key], bool)
+        if value == 'default':
+            overrides.pop(key, None)
+        elif boolean and value in ('true', 'false'):
+            overrides[key] = value == 'true'
+        elif not boolean and value.isdigit() and (int(value) > 0 or key == 'hold_seconds'):
+            overrides[key] = int(value)
+        else:
+            sys.exit(f'test-pool: {key} takes {"true or false" if boolean else "a positive integer"}')
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        with open(path + '.tmp', 'w') as f:
+            json.dump(overrides, f, indent=2)
+        os.replace(path + '.tmp', path)
+    print(json.dumps(load_config(), indent=2))
+
+
+def doctor():
+    ok = True
+    print(f'python {sys.version.split()[0]} at {sys.executable}')
+    me = os.path.realpath(__file__)
+    for tool in ('xcodebuild', 'xcrun', 'swift'):
+        first = next((os.path.join(d, tool) for d in os.environ.get('PATH', '').split(':')
+                      if os.access(os.path.join(d, tool), os.X_OK)), None)
+        wrapped = bool(first) and os.path.realpath(first) == me
+        try:
+            real = real_tool(tool)
+        except SystemExit:
+            real, ok = 'MISSING', False
+        print(f'{tool}: {"queued through " + first if wrapped else "not queued in this shell"}; real {real}')
+    try:
+        config, total, level, jobs, outside, simlock, _ = snapshot()
+        print(f'state {STATE_DIR}: {len(jobs)} live job(s) after pruning; total limit {total} at pressure {level}; '
+              f'{sum(p["counted"] for p in outside)} build(s) and {sum(not p["counted"] for p in outside)} '
+              'test run(s) outside the queue')
+        print(f'config {json.dumps(config)}')
+        print(f'simlock {json.dumps(simlock) if simlock else "not running (not asked)"}')
+    except OSError as error:
+        print(f'state {STATE_DIR}: {error}')
+        ok = False
+    booted = [d for devices in simulator_listing().values() for d in devices if d.get('state') == 'Booted']
+    print(f'{len(booted)} booted simulator(s); test-pool neither boots nor leases them. Devices T3, Simlock or a '
+          'person opened bypass the queue; check one is free before naming it in -destination')
+    print('ok' if ok else 'problems found')
+    return 0 if ok else 1
+
+
+def main():
+    tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+    if tool in ('xcodebuild', 'xcrun', 'swift'):
+        wrap(tool, args)
+    command = args[0] if args else 'status'
+    if command in ('status', 'queue'):
+        show(command == 'queue', '--json' in args)
+    elif command == 'config':
+        configure(args[1:])
+    elif command == 'doctor':
+        sys.exit(doctor())
+    else:
+        sys.exit('usage: test-pool [status|queue] [--json] | config [KEY VALUE] | doctor')
+
+
+if __name__ == '__main__':
+    main()

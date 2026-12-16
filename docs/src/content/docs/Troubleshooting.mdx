@@ -37,6 +37,10 @@ Shims are stale. Run `mise reshim`. If the tool was installed by a project confi
 
 The Brewfile has an entry Homebrew cannot install. Run `brew bundle install --file ~/.config/homebrew/Brewfile --no-upgrade` directly to see which one. The hash comment in the script means it reruns on the next apply after the Brewfile is fixed.
 
+### An agent's `xcodebuild` or `swift test` sits silent
+
+It is waiting in the [Apple build and test queue](/managed-dotfiles/agents#apple-build-and-test-queue); its stderr says for what. `test-pool status` lists every job and what holds the slots. To bypass the queue while you investigate, run `test-pool config enabled false`, and `test-pool config enabled true` afterwards.
+
 ### Signed commits fail with "No such file or directory"
 
 `~/.ssh/id_ed25519` is missing. Generate or copy it, then register the public key on GitHub as a signing key. The allowed-signers file lists the expected public key.

@@ -27,6 +27,8 @@ import { FileTree } from "@astrojs/starlight/components";
   - dot_bash_profile
   - dot_zshenv
   - private_dot_local/agent-bin/executable_op agent-only `op`
+  - private_dot_local/agent-bin/symlink_xcodebuild, symlink_xcrun, symlink_swift agent-only links to `test-pool`
+  - private_dot_local/bin/executable_test-pool the shared Apple build and test queue
   - private_dot_local/bin/executable_mcp-bridge MCP bridge for Antigravity
   - private_dot_local/bin/executable_mac-maintenance nightly certificate renewal, simulator, cache, temp, and idle worktree cleanup
   - dot_default-python-packages
@@ -36,7 +38,7 @@ import { FileTree } from "@astrojs/starlight/components";
   - private_dot_ssh/
     - private_config
   - private_dot_config/
-    - agent-path.sh puts the agent-only `op` first on PATH
+    - agent-path.sh puts the agent-only `op` and Xcode tool links first on PATH
     - deployer/conf.d/ app registrations, encrypted when they contain private settings
     - homebrew/Brewfile
     - mise/config.toml
@@ -67,7 +69,7 @@ import { FileTree } from "@astrojs/starlight/components";
   - src/content/docs/
   - assets/Dottie/
 - references/chezmoi/ chezmoi notes agents read before changing names, scripts, templates or externals
-- tests/ memory watchdog, agent `op` and T3 PR watch tests
+- tests/ memory watchdog, agent `op`, test queue and T3 PR watch tests
 - .github/workflows/
   - docs-deploy.yaml
   - docs-test-deploy.yaml

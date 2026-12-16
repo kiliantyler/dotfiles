@@ -89,6 +89,55 @@ For local Rust edits, agents use [Blaze](/management-tools/mise#optional-blaze-c
 
 In a fresh Xenon Sync worktree, agents prepare the local SQLx test cache from `server/` with the installed refresh script. They refresh it again when migrations or integration-test queries change.
 
+## Apple build and test queue
+
+Agents in several worktrees share one Mac, so their Xcode builds and tests share one queue. `~/.local/agent-bin` holds `xcodebuild`, `xcrun` and `swift` links to `~/.local/bin/test-pool`. Only agent shells put that folder first on `PATH`, Node and pnpm child processes included, so a person's shell, Xcode and hosted CI never see the queue. The wrapper sorts each command, waits for its turn, then execs the real tool in the same process. The tool keeps the PID, arguments, working directory, output, exit status and signals, and writes its build products and result bundles where it always does.
+
+| Class | Commands | Default limit |
+|---|---|---|
+| build | `xcodebuild` build, build-for-testing, archive, analyze, and the build half of `test`; `swift build` | 1 |
+| sim | `xcodebuild test` and `test-without-building` on the caller's own destination | 2 |
+| swift | `swift test`, `xcrun swift test` | 2 |
+| leased | tests on a Simlock lease; Simlock caps those devices | none here |
+| total | every running job's classes added up | 3 |
+
+- **Runs at once:** probes and result inspection (`xcodebuild -version`, `-list`, `-showBuildSettings`, `clean`, `xcrun simctl`, `xcrun xcresulttool`, `xcrun --find`, `swift --version`, `swift package`, `swift run`), and every call made from inside an admitted tool, so a build phase that runs `xcrun` never queues behind its own build.
+- **Fair order:** jobs start in arrival order. A waiting job keeps the slots and devices it lacks from everyone behind it, so only work that needs none of them can pass it. A class with nothing running always admits one job, even an oversized one.
+- **Memory pressure** lowers the total for new jobs: 2 at warn, 1 at critical (`kern.memorystatus_vm_pressure_level`). Running jobs keep their slots.
+- **Outside work** counts toward the total: an `xcodebuild` build or `swift-build` started from a person's shell, an absolute path or another tool. It shrinks the total but never closes it: with no agent job running, the next one starts whatever its size. Test runs outside the queue only show in `test-pool status`, because T3's device sessions keep `xcodebuild test-without-building` open for hours while idle.
+
+### Simulators
+
+The queue picks no simulators. Two routes keep tests off each other's devices.
+
+- **Simlock route.** When the [Simlock worker](/management-tools/mise#simlock-for-t3-code) is already running, a `test` or `test-without-building` with exactly one destination that names an iOS simulator in Simlock's catalog (`platform=iOS Simulator,name=<model>[,OS=<version>|latest]`) leases that model and runtime from Simlock, the pool T3's Device panel uses. The wrapper starts `simlock --local lease --bind-pid <its own PID>`, reads the grant, and runs the tool with `-destination platform=iOS Simulator,id=<leased UDID>` and `-DVTSimulatorSetLocation=<Simlock's device set>` (Xcode 27 or later). Simlock releases the device when that process exits, whether it passed, failed, was cancelled or its caller died first. The lease comes before the queue, so a test waiting on Simlock holds nothing here, and a running job never waits on Simlock. A busy pool keeps the command waiting; a lease Simlock refuses fails the command rather than falling back. Each lease is the agent's own: the wrapper never reuses a T3 session's device.
+- **Focused reruns.** The queue remembers for 30 days the model and runtime of each device it leased. A rerun whose `id=` names such a device, read from an earlier result bundle after Simlock retired it, leases that model and runtime again. Any other UDID stays as written.
+- **Own route.** Everything else keeps its destination: a pinned UDID, a custom `-DVTSimulatorSetLocation`, several destinations, other platforms, a model or runtime Simlock does not offer, or no Simlock running. Two agent jobs never use one simulator at once, whether they name it or give its UDID. A device another job leased through the shared pool protocol (`/tmp/ios-simulator-pool-$EUID`, Talaria's `ios-simulator-pool`) waits until that lease ends; a lease held by the caller's own job is not a second one. The queue never boots, erases or leases a device itself.
+- **Build for testing** keeps its destination. When the destination is a UDID, the build also keeps one simulator slot for its caller, the shell or Node process that ran it, until that caller's next `test-without-building` starts or the caller exits (120 seconds of idle at most). A runner that times its launch from spawn, like Talaria's `xctest-launch`, never spends that time in the queue. A build for a named simulator keeps no slot: its tests lease from Simlock.
+
+### Tuning and visibility
+
+```sh
+test-pool status            # limits, use, memory pressure, outside builds, Simlock, every job
+test-pool queue --json      # waiting jobs only
+test-pool config            # effective settings
+test-pool config total 4    # change one; `test-pool config total default` restores it
+test-pool doctor            # wrappers, real tools, state, booted simulators, Simlock
+```
+
+Keys: `enabled`, `simlock`, `outside`, `build`, `sim`, `swift`, `total`, `warn_total`, `critical_total`, `hold_seconds`. Status names each job by tool, action, classes, devices, PID and checkout, never by its arguments. A waiting command prints one line to stderr, then one every 30 seconds. State lives in `~/.local/state/test-pool/`. Simlock is asked only when its daemon socket already answers, so a status check never starts it.
+
+### Limits
+
+- A command run by absolute path (`/usr/bin/xcodebuild`), from a shell that dropped `~/.local/agent-bin` from `PATH`, or by a tool with its own `PATH` (Simlock's worker, T3's `agent-device`) skips the queue. Builds among them still count toward the total.
+- `swift run` and other `swift` subcommands pass through, since a server they start would hold a slot.
+- An `xcodebuild test` on the Simlock route builds too, so it holds its leased device while it waits for the build slot.
+- Simlock's catalog is cached for ten minutes, so a model added there can take that long to route.
+
+### Recovery
+
+Records of processes that exited, including a holder killed with `SIGKILL`, are dropped at the next look; a test whose caller died keeps its slot and lease until it exits itself. `test-pool config enabled false` sends every command straight to the real tool, and `test-pool config simlock false` keeps named destinations on the default device set. Deleting `~/.local/state/test-pool/` resets the queue. `tests/test_test_pool.py` covers the classes, limits, fairness, leases, Simlock route and recovery with stand-in tools.
+
 ## VS Code
 
 `~/Library/Application Support/Code/User/settings.json` is tracked. VS Code rewrites it when settings change in the UI, so after a change run:
