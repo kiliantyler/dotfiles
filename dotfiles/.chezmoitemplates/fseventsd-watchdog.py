@@ -113,7 +113,7 @@ def post_cowtail_alert(url, token, title, body, dedupe_key):
         'dedupeKey': dedupe_key,
     }).encode('utf-8')
     req = urllib.request.Request(
-        f'{url}/api/items',
+        f'{url}/actions/api/items',
         data=payload,
         method='POST',
         headers={
