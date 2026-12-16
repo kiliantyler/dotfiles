@@ -73,7 +73,9 @@ For local Rust edits, default to `blaze check` in the affected crate or workspac
 
 For Xenon Sync, run Blaze from `server/`. With the local SQLx adapter, run `bash ~/.blaze/local-sqlx/receipt/refresh-tests.sh` once when `target/blaze-sqlx/schema.sha256` is missing and again after changing migrations or integration-test queries. This uses disposable PostgreSQL 16 in local Docker. If the script or local Docker is unavailable when a refresh is needed, use Cargo.
 
-Reuse the existing iOS Simulator pool (`iOS Test 1` through `iOS Test 6`, `iPhone Duo`, and existing named project simulators) instead of creating per-ticket simulators. If a test or script must create a temporary simulator, delete it in a `trap` or teardown handler before exiting.
+For interactive iOS checks in T3 Code, prefer a compatible simulator from the Simlock host in `device_list` when configured. Use `device_open` and its bound command. Return your lease with `device_close` and `shutdown: true` when finished. Returning a pooled device wipes it. Keep a requested device, a required local service or a repository's existing lease on its original host. Never take over another session's device.
+
+For local test runners, reuse the existing iOS Simulator pool (`iOS Test 1` through `iOS Test 6`, `iPhone Duo`, and existing named project simulators) instead of creating per-ticket simulators. If a test or script must create a temporary simulator, delete it in a `trap` or teardown handler before exiting.
 
 # Releases: tag last
 

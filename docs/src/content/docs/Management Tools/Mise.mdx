@@ -10,6 +10,14 @@ The personal profile uses mise to update the Hindsight CLI on this Mac. When its
 
 Personal Macs also use the portable SwiftLint release. When `xcode-select -p` points to the standalone Command Line Tools, chezmoi sets `XCODE_DEFAULT_TOOLCHAIN_OVERRIDE` in the mise environment so SwiftLint can load SourceKit. Run `chezmoi apply` after switching developer directories.
 
+## Simlock for T3 Code
+
+Personal Macs install [Simlock](https://incubator.callstack.com/simlock/docs/introduction) with `mise install npm:simlock`. The CLI pin lives in the mise template. The gateway, worker, launchd jobs and credentials are machine-specific. Simlock manages them outside chezmoi.
+
+For a single Mac, follow the [gateway setup](https://incubator.callstack.com/simlock/docs/gateway/setup.html) with the listener on loopback. Join the worker on the same Mac with a worker token. Point its `capabilities.agent-device.command` at the executable matching T3's installed version. Enable agent-device, stream and input on both services. Set the worker's `capacity.config.limits.maxRunning` and `capacity.config.limits.ios.maxRunning` to two, keep prewarming off and allow two leases per requester. Install the login services with `simlock --gateway daemon install` and `simlock --local daemon install`.
+
+Enable Simlock hosts in T3 Labs and add the pool in Devices with a separate agent token and a two-device limit. Keep tokens out of shell history and dotfiles. Check `simlock --gateway worker list` and `simlock --gateway daemon status` after setup or a tool upgrade. Verify the pool in T3 by opening a model and returning it. Returning a pooled simulator wipes its contents.
+
 ## Optional Blaze compiler
 
 On a personal Apple Silicon Mac, opt in with `mkdir -p ~/.blaze`, then run `chezmoi apply ~/.config/mise/config.toml` and `mise install http:blaze`. Use `blaze check` inside a Rust crate for incremental feedback. Keep using Cargo for validation and release builds.
