@@ -11,6 +11,7 @@ Every file chezmoi writes into `~`, grouped by what it configures.
 | --------------------------------------------------- | -------------------------------------------------------- | -------------------------------------- |
 | `~/.bash_profile`, `~/.bashrc`, `~/.zshenv`         | `dot_bash_profile`, `dot_bashrc`, `dot_zshenv`           | [Shell](/managed-dotfiles/shell)       |
 | `~/.local/agent-bin/op`                            | `private_dot_local/agent-bin/executable_op`              | [Shell](/managed-dotfiles/shell#1password-for-agents) |
+| `~/.local/bin/test-pool`, `~/.local/agent-bin/xcodebuild`, `xcrun`, `swift` | `private_dot_local/bin/executable_test-pool`, `private_dot_local/agent-bin/symlink_*` | [Agents](/managed-dotfiles/agents#apple-build-and-test-queue) |
 | `~/.config/agent-path.sh`                          | `private_dot_config/agent-path.sh`                       | [Shell](/managed-dotfiles/shell#how-the-wrapper-gets-on-path) |
 | `~/.agents/hooks/`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json` | `dot_agents/hooks/`, `dot_codex/hooks.json`, `dot_gemini/config/hooks.json` | [Agents](/managed-dotfiles/agents#t3-pr-watch-hooks) |
 | `~/.local/bin/mcp-bridge`                          | `private_dot_local/bin/executable_mcp-bridge`            | [Agents](/managed-dotfiles/agents#mcp-servers-and-skills) |
@@ -34,4 +35,4 @@ Every file chezmoi writes into `~`, grouped by what it configures.
 | `~/.config/mise/config.toml`                        | `private_dot_config/mise/config.toml.tmpl`                    | [mise](/management-tools/mise)         |
 | `~/.config/sops/age/private_keys.txt`               | `private_dot_config/sops/age/…​.age`                      | [age](/management-tools/age)           |
 
-Not managed, by design: `~/.config/secrets.env`, `~/.config/mac-alerts.env`, `/etc/mac-alerts.env`, `~/.config/op/agent.env`, `~/.config/deployer/webhook-secret`, Caddy's `~/.config/caddy/conf.d/*.caddy` (each app's installer writes its own), the rest of `~/.codex/` (Codex keeps its own state), shell history, and anything an app writes under `~/Library` other than VS Code settings.
+Not managed, by design: `~/.local/state/test-pool/` (the queue's live state), `~/.config/secrets.env`, `~/.config/mac-alerts.env`, `/etc/mac-alerts.env`, `~/.config/op/agent.env`, `~/.config/deployer/webhook-secret`, Caddy's `~/.config/caddy/conf.d/*.caddy` (each app's installer writes its own), the rest of `~/.codex/` (Codex keeps its own state), shell history, and anything an app writes under `~/Library` other than VS Code settings.

@@ -24,6 +24,8 @@ Personal macOS setup managed with [chezmoi](https://www.chezmoi.io/). macOS only
 │   ├── dot_bashrc, dot_bash_profile                  # the shell config
 │   ├── dot_zshenv                                    # shim: sources ~/.bashrc for stray zsh callers
 │   ├── private_dot_local/agent-bin/executable_op     # agent-only op: Connect for reads, service account otherwise
+│   ├── private_dot_local/agent-bin/symlink_{xcodebuild,xcrun,swift}  # agent-only links to test-pool
+│   ├── private_dot_local/bin/executable_test-pool    # shared queue for agents' Apple builds and tests; Simlock leases
 │   ├── private_dot_local/bin/executable_mcp-bridge   # Secret Drop token -> stdio MCP bridge for Antigravity
 │   ├── private_dot_local/bin/executable_mac-maintenance # nightly certificate renewal, simulator, temp, cache, and idle worktree cleanup
 │   ├── private_dot_gitconfig.tmpl                    # one file, ssh signing with ~/.ssh/id_ed25519
@@ -50,7 +52,7 @@ Personal macOS setup managed with [chezmoi](https://www.chezmoi.io/). macOS only
 ├── cloudflare/                    # Worker behind install.dotfiles.wiki (generic, serves any GitHub user)
 ├── docs/                          # Astro Starlight wiki at dotfiles.wiki (bun)
 ├── references/chezmoi/            # chezmoi reference for agents: naming, scripts, templates, externals, commands
-├── tests/                        # memory watchdog, agent op and T3 PR watch tests
+├── tests/                        # memory watchdog, agent op, test queue and T3 PR watch tests
 ├── install.sh                     # macOS bootstrap: Xcode CLT -> chezmoi -> init --apply
 └── Taskfile.yaml                  # `task docs:serve`
 ```
