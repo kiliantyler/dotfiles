@@ -527,6 +527,12 @@ class SimlockRoute(Pool):
         self.assertEqual(out.returncode, 1)
         self.assertIn('UNKNOWN_MODEL', out.stderr)
         self.assertEqual(self.started(), {})
+        self.assertIn('test-pool config simlock false', out.stderr)
+        self.pool('config', 'simlock', 'false')
+        (self.fake / 'gates/kept').touch()
+        command = ['xcodebuild', 'test', '-destination', 'platform=iOS Simulator,name=iPhone']
+        subprocess.run(command, env={**self.env, 'FAKE_TAG': 'kept'}, check=True, timeout=CEILING)
+        self.assertEqual(self.destination('kept'), command[1:])
 
     def test_a_lease_request_that_timed_out_in_simlocks_queue_asks_again(self):
         (self.fake / 'simlock-fail').write_text('10 LEASE_TIMEOUT')

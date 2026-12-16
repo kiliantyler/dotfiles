@@ -727,15 +727,15 @@ def configure(args):
         if len(args) != 2 or args[0] not in DEFAULTS:
             sys.exit(f'usage: test-pool config [KEY VALUE|KEY default]; keys: {", ".join(DEFAULTS)}')
         key, value = args
+        boolean = isinstance(DEFAULTS[key], bool)
         if value == 'default':
             overrides.pop(key, None)
-        elif key in ('enabled', 'outside') and value in ('true', 'false'):
+        elif boolean and value in ('true', 'false'):
             overrides[key] = value == 'true'
-        elif key not in ('enabled', 'outside') and value.isdigit() and (int(value) > 0 or key == 'hold_seconds'):
+        elif not boolean and value.isdigit() and (int(value) > 0 or key == 'hold_seconds'):
             overrides[key] = int(value)
         else:
-            sys.exit(f'test-pool: {key} takes '
-                     f'{"true or false" if key in ("enabled", "outside") else "a positive integer"}')
+            sys.exit(f'test-pool: {key} takes {"true or false" if boolean else "a positive integer"}')
         os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
         with open(path + '.tmp', 'w') as f:
             json.dump(overrides, f, indent=2)
