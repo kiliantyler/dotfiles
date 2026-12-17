@@ -134,9 +134,16 @@ Enroll only trusted clones on a trusted worker. In the private runtime file `~/.
 ```
 
 - The optional `keep` list requests Simlock slim mode for this project's leases on either Mac. List the service categories the app needs. This example omits Siri, Health, personal information sync, family services and bundled app services on Simlock 0.11. Use `TEST_POOL_FULL=1` to use the worker's default mode instead. Leave out `keep` for projects that need every service.
-- Run from the repository root. Use an unsigned `xcodebuild test` with a project, scheme and named iOS simulator or `test-without-building` with an in-tree `Build/Products/*.xctestrun`. Both need a new `-resultBundlePath`. Project builds send current Git files, including non-ignored edits and new files in the listed inputs and project, plus declared node_modules inputs. Review those paths for private data. Prebuilt tests send the products tree instead. Build-for-testing remains local so its caller can reuse the binaries.
+- Run from the repository root or the directory containing the enrolled project. Use `xcodebuild test` with a scheme and a named iOS simulator, or `test-without-building` with an in-tree `Build/Products/*.xctestrun`. A single project in the current directory can be inferred. The queue returns results to the requested path or prints a new path under `~/.local/state/test-pool/results/`.
+- Project builds send tracked and non-ignored working files under the listed repository-relative paths. The snapshot includes the project file, shared schemes, package resolution and declared node_modules inputs even for generated projects. Review paths for private data. List individual non-secret fixture variables in `env`. For pnpm builds, `modules` maps each package directory to an ordered list of installed dependencies to copy, with direct packages before their dependencies. Prebuilt tests send the products tree. Build-for-testing remains local so its caller can reuse the binaries.
 - The worker checks Xcode, runtime, pressure and free space, serializes SSH jobs and uses a disposable directory. It streams Xcode logs and returns the result bundle even on test failure. Disconnecting stops the remote job. Explicit device IDs, custom device sets, host-dependent options and unenrolled clones stay local.
 - Use `TEST_POOL_HOST=local` for local services, captures or machine-specific inputs. Use `TEST_POOL_HOST=remote` to require the second Mac for an eligible named test. `test-pool status` shows a dispatched job as `remote`. Check the worker's Simlock history for lease returns.
+
+#### Talaria
+
+Add `"runner": "scripts/test-ios"` and `"model": "iPhone 17"` to the enrollment for `app/Talaria.xcodeproj`. Include the app sources, test fixtures, package, runner, launch guard, simulator helper and selection tools in the snapshot. Continue using `scripts/test-ios` as usual.
+
+The agent shell checks for overflow after Talaria loads its environment and plans the tests. Package tests and changed-file selection stay local. For hosted tests the queue holds the worktree lock and runs the same script on the worker. Talaria owns the only lease and controls launch recovery. The queue copies the logs, result streams and bundles back into `app/.codex-tmp/xctest/results/`. Explicit simulator settings, custom environment files, screenshots, gesture and reference recording runs stay on the original Mac. The runner's own `--remote` option still dispatches its diagnostics workflow.
 
 ### Tuning and visibility
 

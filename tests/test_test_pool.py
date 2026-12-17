@@ -36,6 +36,9 @@ trap 'trap - INT; kill -INT $$' INT  # die of SIGINT like a real tool, not only 
 if [ "$1" = -version ] && [ -f "$FAKE_DIR/xcode" ]; then exec cat "$FAKE_DIR/xcode"; fi
 if [ "$FAKE_TAG" = worker ]; then
     [ ! -f .env ] || exit 80
+    if [ -f check-inputs ]; then
+        [ -f Example.xcodeproj/project.pbxproj ] && [ "$TEST_RUNNER_UI_TESTING" = 1 ] || exit 83
+    fi
     mkdir tests.xcresult
     if [ "$1" = test ]; then
         cp Source.swift tests.xcresult/evidence || exit 81
@@ -602,6 +605,7 @@ class RemoteRoute(Pool):
         ssh.write_text(r'''#!/bin/bash
 echo connected >> "$FAKE_DIR/ssh"
 [ -f "$FAKE_DIR/offline" ] && exit 255
+unset BASH_ENV TEST_RUNNER_UI_TESTING
 export PATH="$FAKE_DIR/../real:/usr/bin:/bin" FAKE_TAG=worker
 for command in "$@"; do :; done
 eval "${command#*; }"
@@ -668,6 +672,70 @@ eval "${command#*; }"
         run.wait(CEILING)
         self.until(lambda: 'ended ' in (self.fake / 'simlock-events').read_text(), 'remote lease release')
         self.assertFalse((self.repo / 'local.xcresult').exists())
+
+    def nested_project(self, **options):
+        ios = self.repo / 'app'
+        ios.mkdir()
+        (self.repo / 'Example.xcodeproj').rename(ios / 'Example.xcodeproj')
+        (self.repo / 'Source.swift').rename(ios / 'Source.swift')
+        (self.repo / '.gitignore').write_text('*.xcodeproj/\n')
+        policy = Path(self.env['HOME']) / '.local/state/test-pool/remote.json'
+        policy.write_text(json.dumps({str(self.repo.resolve() / '.git'): {
+            'project': 'app/Example.xcodeproj', 'inputs': ['app'], **options}}))
+        return ios
+
+    def test_generated_project_runs_from_its_subdirectory_and_returns_implicit_bundle(self):
+        (self.nested_project(env=['TEST_RUNNER_UI_TESTING']) / 'check-inputs').touch()
+        (self.fake / 'gates/worker').touch()
+        run = self.start('run/app', 'xcodebuild', 'test', '-scheme', 'Example', *self.args[-4:-2],
+                         TEST_RUNNER_UI_TESTING='1')
+        self.assertEqual(run.wait(CEILING), 0)
+        results = Path(self.env['HOME']) / '.local/state/test-pool/results'
+        self.assertEqual([p.read_text() for p in results.glob('*.xcresult/evidence')], ['current edits'])
+        self.assertIn('Example.xcodeproj', (self.fake / 'args-worker').read_text())
+
+    def runner(self, **env):
+        self.env.pop('IOS_SIMULATOR_POOL_DIR')
+        app = self.nested_project(runner='scripts/test-ios', model='iPhone')
+        scripts = app / 'scripts'
+        scripts.mkdir()
+        (scripts / 'ios-simulator-pool').write_text('ios_pool_simlock() { :; }\n')
+        script = scripts / 'test-ios'
+        script.write_text(r'''#!/bin/bash
+if [ "$FAKE_TAG" != worker ]; then echo local > "$FAKE_DIR/route"; exit; fi
+[ "$TALARIA_SIMLOCK" = 1 ] && [ "$4" = TalariaTests/Example ] || exit 77
+dir=.codex-tmp/xctest/results
+mkdir -p "$dir/run.xcresult"
+echo "$4" > "$dir/run.log"
+cp Source.swift "$dir/run.xcresult/evidence"
+exit 65
+''')
+        entry = Path(self.env['HOME']) / '.local/bin/test-pool'
+        entry.parent.mkdir()
+        entry.symlink_to(SCRIPT)
+        hook = SCRIPT.parents[2] / 'private_dot_config/agent-path.sh'
+        return self.start('run', '/opt/homebrew/bin/bash', str(script), '--repeat', '1', '--',
+                          'TalariaTests/Example', BASH_ENV=str(hook), _TALARIA_ENV_LOADED='1', **env)
+
+    def test_project_runner_owns_the_only_lease_and_returns_logs_even_on_failure(self):
+        run = self.runner()
+        self.assertEqual(run.wait(CEILING), 65)
+        results = self.repo / 'app/.codex-tmp/xctest/results'
+        self.assertEqual((results / 'run.log').read_text().strip(), 'TalariaTests/Example')
+        self.assertEqual((results / 'run.xcresult/evidence').read_text(), 'current edits')
+        self.assertFalse((self.fake / 'simlock-events').exists())
+
+    def test_runner_keeps_explicit_devices_on_their_original_host(self):
+        run = self.runner(IOS_SIMULATOR_ID=PAD)
+        self.assertEqual(run.wait(CEILING), 0)
+        self.assertEqual((self.fake / 'route').read_text().strip(), 'local')
+        self.assertFalse((self.fake / 'ssh').exists())
+
+    def test_localhost_build_settings_never_travel_to_a_worker(self):
+        run = self.start('run', 'xcodebuild', *self.args, 'APP_HOST=localhost:9000')
+        self.until_started('run')
+        self.assertFalse((self.fake / 'ssh').exists())
+        self.finish(run)
 
 
 class SimulatorPriority(unittest.TestCase):

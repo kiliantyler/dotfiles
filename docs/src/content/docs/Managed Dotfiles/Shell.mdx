@@ -93,7 +93,7 @@ The wrapper reads `OP_AGENT_CONNECT_HOST`, `OP_AGENT_CONNECT_TOKEN` and `OP_AGEN
 
 ### How the wrapper gets on `PATH`
 
-`~/.config/agent-path.sh` is one line that puts `~/.local/agent-bin` first on `PATH` unless it is already first. Three things source it:
+`~/.config/agent-path.sh` puts `~/.local/agent-bin` first on `PATH` unless it is already first. It provides a default `BASH_ENV` for child Bash scripts so the [Talaria runner](/managed-dotfiles/agents#talaria) can check the second Mac before acquiring a device. Three things source it:
 
 | Shell | Sourced by | Why |
 |---|---|---|
