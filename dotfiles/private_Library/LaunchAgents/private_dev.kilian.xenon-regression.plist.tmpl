@@ -1,0 +1,32 @@
+{{- $root := joinPath .chezmoi.homeDir ".local/state/xenon-regression" -}}
+{{- if stat (joinPath $root ".xenon-regression-worker") -}}
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>dev.kilian.xenon-regression</string>
+    <key>WorkingDirectory</key><string>{{ $root }}/browser</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key><string>{{ .chezmoi.homeDir }}/.local/agent-bin:{{ .chezmoi.homeDir }}/.local/bin:{{ .chezmoi.homeDir }}/.local/share/mise/shims:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>GIT_TERMINAL_PROMPT</key><string>0</string>
+    </dict>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string><string>-ec</string>
+        <string><![CDATA[
+            test -f ../.xenon-regression-worker
+            test "$(git remote get-url origin)" = https://github.com/xenonbrowser/browser.git
+            git fetch --quiet origin main
+            file=origin/main:scripts/xenon-regression.mjs
+            git cat-file -e "$file" 2>/dev/null || exit 0
+            git show "$file" > ../worker.mjs
+            exec node ../worker.mjs > ../last.log 2>&1
+        ]]></string>
+    </array>
+    <key>ProcessType</key><string>Background</string>
+    <key>StartInterval</key><integer>60</integer>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+{{ end -}}

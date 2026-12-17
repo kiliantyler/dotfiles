@@ -48,7 +48,7 @@ Personal macOS setup managed with [chezmoi](https://www.chezmoi.io/). macOS only
 │   ├── .work/                                        # encrypted work variants of the Claude/Codex files
 │   └── private_Library/
 │       ├── Application Support/Code/User/settings.json
-│       └── LaunchAgents/{com.tailscale.start-at-login.plist,dev.kilian.mac-maintenance.plist.tmpl,private_dev.kilian.simlock-uplink.plist.tmpl}
+│       └── LaunchAgents/{com.tailscale.start-at-login.plist,dev.kilian.mac-maintenance.plist.tmpl,private_dev.kilian.xenon-regression.plist.tmpl,private_dev.kilian.simlock-uplink.plist.tmpl}
 ├── cloudflare/                    # Worker behind install.dotfiles.wiki (generic, serves any GitHub user)
 ├── docs/                          # Astro Starlight wiki at dotfiles.wiki (bun)
 ├── references/chezmoi/            # chezmoi reference for agents: naming, scripts, templates, externals, commands

@@ -145,6 +145,12 @@ Add `"runner": "scripts/test-ios"` and `"model": "iPhone 17"` to the enrollment 
 
 The agent shell checks for overflow after Talaria loads its environment and plans the tests. Package tests and changed-file selection stay local. For hosted tests the queue holds the worktree lock and runs the same script on the worker. Talaria owns the only lease and controls launch recovery. The queue copies the logs, result streams and bundles back into `app/.codex-tmp/xctest/results/`. Explicit simulator settings, custom environment files, screenshots, gesture and reference recording runs stay on the original Mac. The runner's own `--remote` option still dispatches its diagnostics workflow.
 
+### Xenon regression
+
+Only the designated Mac runs this LaunchAgent. In `~/.local/state/xenon-regression`, create a dedicated detached clone of `https://github.com/xenonbrowser/browser.git` named `browser` with the full history of main, then create the empty file `.xenon-regression-worker` beside it. Apply the LaunchAgent with chezmoi and bootstrap it in the user's GUI domain. The GitHub CLI needs read access to Actions and permission to write commit statuses.
+
+The agent fetches the worker from main, never a PR. Each invocation runs at most one group through the Apple test queue. The worker defers to interactive jobs and memory pressure, and a release can pin an older commit. Inspect `regression.json`, `last.log` and the clone's test bundles for progress. To disable, boot out `dev.kilian.xenon-regression`, remove the marker and apply the template again.
+
 ### Tuning and visibility
 
 ```sh
