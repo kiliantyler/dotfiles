@@ -11,6 +11,7 @@ Every file chezmoi writes into `~`, grouped by what it configures.
 | --------------------------------------------------- | -------------------------------------------------------- | -------------------------------------- |
 | `~/.bash_profile`, `~/.bashrc`, `~/.zshenv`         | `dot_bash_profile`, `dot_bashrc`, `dot_zshenv`           | [Shell](/managed-dotfiles/shell)       |
 | `~/.local/agent-bin/op`                            | `private_dot_local/agent-bin/executable_op`              | [Shell](/managed-dotfiles/shell#1password-for-agents) |
+| Simlock gateway and local worker settings, including test queue limits | `.chezmoiscripts/run_after_sync-simlock.py` | [Simlock](/management-tools/mise#simlock-for-t3-code) |
 | `~/.local/bin/test-pool`, `~/.local/agent-bin/xcodebuild`, `xcrun`, `swift` | `private_dot_local/bin/executable_test-pool`, `private_dot_local/agent-bin/symlink_*` | [Agents](/managed-dotfiles/agents#apple-build-and-test-queue) |
 | `~/.config/agent-path.sh`                          | `private_dot_config/agent-path.sh`                       | [Shell](/managed-dotfiles/shell#how-the-wrapper-gets-on-path) |
 | `~/.agents/hooks/`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json` | `dot_agents/hooks/`, `dot_codex/hooks.json`, `dot_gemini/config/hooks.json` | [Agents](/managed-dotfiles/agents#t3-pr-watch-hooks) |

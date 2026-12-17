@@ -2,6 +2,7 @@
 key.txt.age
 
 {{ if .isWork }}
+.chezmoiscripts/sync-simlock.py
 .chezmoiscripts/fseventsd-watchdog.sh
 Library/LaunchAgents/com.tailscale.start-at-login.plist
 {{ else }}

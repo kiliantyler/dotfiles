@@ -12,11 +12,19 @@ Personal Macs also use the portable SwiftLint release. When `xcode-select -p` po
 
 ## Simlock for T3 Code
 
-Personal Macs install [Simlock](https://incubator.callstack.com/simlock/docs/introduction) with `mise install npm:simlock`. The CLI pin lives in the mise template. The gateway, worker, launchd jobs and credentials are machine-specific. Simlock manages them outside chezmoi.
+Personal Macs install [Simlock](https://incubator.callstack.com/simlock/docs/introduction) with `mise install npm:simlock`. The CLI pin lives in the mise template. Simlock manages enrollment, credentials and login services. Keep both JSON files local because they can contain tokens.
 
-For a single Mac, follow the [gateway setup](https://incubator.callstack.com/simlock/docs/gateway/setup.html) with the listener on loopback. Join the worker on the same Mac with a worker token. Point its `capabilities.agent-device.command` at the executable matching T3's installed version. Enable agent-device, stream and input on both services. Set the worker's `capacity.config.limits.maxRunning` and `capacity.config.limits.ios.maxRunning` to two, keep prewarming off and allow two leases per requester. Install the login services with `simlock --gateway daemon install` and `simlock --local daemon install`.
+For a single Mac, follow the [gateway setup](https://incubator.callstack.com/simlock/docs/gateway/setup.html) with the listener on loopback. Join the worker on the same Mac with a worker token. Point its `capabilities.agent-device.command` at the executable matching T3's installed version. Enable agent-device, stream and input on both services. Keep prewarming off and allow two leases per requester. Install the login services with `simlock --gateway daemon install` and `simlock --local daemon install`.
 
 Enable Simlock hosts in T3 Labs and add the pool in Devices with a separate agent token and a two-device limit. Keep tokens out of shell history and dotfiles. Check `simlock --gateway worker list` and `simlock --gateway daemon status` after setup or a tool upgrade. Verify the pool in T3 by opening a model and returning it. Returning a pooled simulator wipes its contents.
+
+On a personal Mac with both `~/.simlock/gateway/config.json` and `~/.simlock/config.json`, run `chezmoi apply` after enrollment. The `run_after_sync-simlock.py` script syncs the gateway and local worker through the Simlock CLI. It enables streaming, input and agent-device, allows two leases per requester and disables update checks. On the local worker it disables Android virtualization, downloads, simulator audio and the file events capability. It allows one warm boot at a time.
+
+The script sets the local worker's global and iOS limits to three simulators, budgets 10 GiB per device and pauses new devices at a memory warning. It also sets the [Apple build and test queue limits](/managed-dotfiles/agents#apple-build-and-test-queue). The gateway URL, worker label, join token and agent-device executable path stay local. Additional workers keep their own settings.
+
+Change the limits in the script. Apply it again, then check `simlock --local status` for leases, reservations and queued requests. Once idle, run `simlock --local daemon restart` and check `simlock --local daemon status` and `test-pool config`. Applying dotfiles never restarts the worker.
+
+If restoring the same gateway, recover its worker credential from your private backup. A replacement gateway must issue a new worker token. Never add the live worker file to Git.
 
 ### Additional Mac worker
 
@@ -36,7 +44,7 @@ from its leased runtime. The gateway places compatible Device panel sessions.
 The [Apple test queue](/managed-dotfiles/agents#overflow-to-a-second-mac) can also send enrolled XCTest jobs over SSH.
 The worker needs noninteractive SSH, Homebrew Python 3.14 or later on PATH, a matching Xcode and access to build dependencies.
 
-For memory-intensive suites, start with one simulator on each Mac. Charge 12 GiB against each worker's Simlock budget per iOS device and pause new devices at the first macOS memory warning. Simlock uses the estimate to decide when to admit a new device. Check that the budget can fit one device and that no leases or reservations are active before restarting each worker.
+For memory-intensive suites on the additional worker, start with one simulator. Charge 12 GiB against its Simlock budget per iOS device and pause new devices at the first macOS memory warning. Simlock uses the estimate to decide when to admit a new device. Check that the budget can fit one device and that no leases or reservations are active before restarting each worker.
 
 ```sh
 simlock --local config set capacity.config.ramBudget.iosBytesPerDevice 12884901888

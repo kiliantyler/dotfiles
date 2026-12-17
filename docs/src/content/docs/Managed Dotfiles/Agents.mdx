@@ -103,6 +103,8 @@ Agents in several worktrees share one Mac, so their Xcode builds and tests share
 | leased | tests on a Simlock lease; Simlock caps those devices | none here |
 | total | every running job's classes added up | 3 |
 
+On the [Simlock gateway Mac](/management-tools/mise#simlock-for-t3-code), chezmoi sets four build slots, three simulator slots and a total of seven. The warning and critical memory limits still apply. New commands read the limits when they enter the queue. Commands already waiting keep their original limits.
+
 - **Runs at once:** probes and result inspection (`xcodebuild -version`, `-list`, `-showBuildSettings`, `clean`, `xcrun simctl`, `xcrun xcresulttool`, `xcrun --find`, `swift --version`, `swift package`, `swift run`), and every call made from inside an admitted tool, so a build phase that runs `xcrun` never queues behind its own build.
 - **Fair order:** jobs start in arrival order. A waiting job keeps the slots and devices it lacks from everyone behind it, so only work that needs none of them can pass it. A class with nothing running always admits one job, even an oversized one.
 - **Memory pressure** lowers the total for new jobs: 2 at warn, 1 at critical (`kern.memorystatus_vm_pressure_level`). Running jobs keep their slots.
