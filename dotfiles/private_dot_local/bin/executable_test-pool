@@ -2,18 +2,22 @@
 """One queue for local agents' Apple builds and tests, shared by every checkout on this Mac.
 
 Called as xcodebuild, xcrun or swift (links in ~/.local/agent-bin, which only agent shells put on PATH), it sorts
-the command into a class, waits its turn, then execs the real tool. The tool keeps this process's PID, arguments,
-working directory, I/O, exit status and signals. Probes (`-version`, `simctl`, `xcresulttool`, ...) exec at once.
+the command into a class. Local tools keep this PID. Enrolled XCTest jobs can use a second Mac over SSH.
+Probes (`-version`, `simctl`, `xcresulttool`, ...) exec at once.
 Called as test-pool, it shows and tunes the queue: status, queue, config, doctor.
 """
+from pathlib import Path
 import fcntl
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 
 HOME = os.path.expanduser('~')
@@ -268,8 +272,9 @@ class Lease:
     def __init__(self):
         self.cli = None
 
-    def request(self, model, runtime, label, pid):
+    def request(self, model, runtime, label, pid, keep=()):
         os.makedirs(os.path.join(STATE_DIR, 'leases'), mode=0o700, exist_ok=True)
+        mode = ['--mode', 'slim', '--except', ','.join(keep)] if keep else []
         grant, errors = (os.path.join(STATE_DIR, 'leases', f'{pid}.{n}') for n in ('grant', 'err'))
         started, reported = time.time(), 0
         while True:
@@ -278,7 +283,7 @@ class Lease:
                 # Agent shells can kill the entire command group as soon as Xcode exits.
                 # Keep the holder alive to observe --bind-pid and release that one lease.
                 self.cli = subprocess.Popen(['simlock', '--local', 'lease', '--platform', 'ios', '--device', model,
-                                             '--os', runtime, '--bind-pid', str(pid), '--label', label],
+                                             '--os', runtime, *mode, '--bind-pid', str(pid), '--label', label],
                                             stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
             while self.cli.poll() is None:
                 with open(grant) as f:
@@ -286,7 +291,9 @@ class Lease:
                 if line.endswith('\n'):
                     for path in (grant, errors):
                         os.unlink(path)
-                    return json.loads(line)
+                    grant = json.loads(line)
+                    lower_simulator_priority(grant)
+                    return grant
                 waited = time.time() - started
                 if waited >= reported:
                     say(f'{label.removeprefix("test-pool ")} waits for a Simlock {model} ({runtime}) lease '
@@ -316,6 +323,59 @@ class Lease:
                 self.cli.wait(30)
             except subprocess.TimeoutExpired:
                 self.cli.kill()
+
+
+def lower_simulator_priority(grant):
+    """CoreSimulator launches these separately from Xcode. Only touch this grant's private boot."""
+    device_set = grant.get('environment', {}).get('SIMLOCK_IOS_DEVICE_SET')
+    if not device_set or not os.path.isdir(device_set):
+        return
+    folder = os.path.join(device_set, grant['device']['address'], 'data/')
+    table = processes({'jobs': []})
+    roots = [pid for pid, (parent, _, _, name) in table.items() if parent == 1 and name == 'launchd_sim']
+    for root in roots:
+        command = subprocess.run(['/bin/ps', '-ww', '-o', 'args=', '-p', str(root)], capture_output=True,
+                                 text=True).stdout
+        if folder not in command:
+            continue
+        # A background launchd_sim also backgrounds future apps and the XCTest runner.
+        # Keep automation services responsive. Throttle indexing and content processing,
+        # and use a gentler nice adjustment for the rest of this boot's existing services.
+        background = ('widget', 'spotlight', 'analysis', 'poster', 'news', 'extraction',
+                      'mobileasset', 'photo', 'modelcatalog', 'diagnostic', 'triald')
+        changed = 0
+        for pid, (_, _, _, name) in table.items():
+            if root not in ancestors(pid, table) or name in (
+                    'launchd_sim', 'SpringBoard', 'backboardd', 'testmanagerd', 'accessibilityd',
+                    'AccessibilityUIServer', 'runningboardd', 'installd'):
+                continue
+            try:
+                if any(part in name.lower() for part in background):
+                    # Darwin sys/resource.h: PRIO_DARWIN_PROCESS, PRIO_DARWIN_BG (taskpolicy -b).
+                    os.setpriority(4, pid, 0x1000)
+                elif os.getpriority(os.PRIO_PROCESS, pid) < 10:
+                    os.setpriority(os.PRIO_PROCESS, pid, 10)
+                else:
+                    continue
+                changed += 1
+            except OSError:
+                pass  # Protected services and processes that already exited.
+        say(f'lowered priority for {changed} simulator processes')
+        return
+    say('could not identify the private simulator process tree; keeping Xcode priority limits')
+
+
+def xctest_command(real, args):
+    """Keep the original PID for --bind-pid. A prebuilt test has no compile jobs."""
+    args = list(args)
+    if 'test-without-building' not in args:
+        if '-jobs' not in args:
+            args.extend(['-jobs', '2'])
+        elif args.index('-jobs') + 1 < len(args):
+            i = args.index('-jobs') + 1
+            if args[i].isdigit() and int(args[i]) > 2:
+                args[i] = '2'
+    return ['/usr/sbin/taskpolicy', '-c', 'utility', '-d', 'throttle', real, *args]
 
 
 def use_grant(args, grant):
@@ -587,7 +647,7 @@ def real_tool(tool):
     sys.exit(f'test-pool: no {tool} on PATH besides the agent wrapper')
 
 
-def exec_real(tool, args, job=None, extra_env=None):
+def exec_real(tool, args, job=None, extra_env=None, xctest=False):
     real = real_tool(tool)
     env = dict(os.environ, **{k: str(v) for k, v in (extra_env or {}).items()})
     if job is not None:
@@ -599,7 +659,8 @@ def exec_real(tool, args, job=None, extra_env=None):
         signal.signal(signal.SIGINT, signal.SIG_DFL)
     for sig, handler in ORIGINAL_SIGNALS.items():
         signal.signal(sig, handler)
-    os.execve(real, [real, *args], env)
+    command = xctest_command(real, args) if xctest else [real, *args]
+    os.execve(command[0], command, env)
 
 
 class Cancelled(Exception):
@@ -608,6 +669,252 @@ class Cancelled(Exception):
 
 def on_signal(sig, _frame):
     raise Cancelled(sig)
+
+
+# --- Overflow to a second Mac --------------------------------------------------------------------------------------
+
+def remember_grant(state, address, target, now):
+    grants = {u: g for u, g in state.get('grants', {}).items() if now - g[2] < GRANT_DAYS * 86400}
+    grants[address.upper()] = [*target, now]
+    state['grants'] = grants
+
+
+def remote_inputs(args, project, roots):
+    """Accept only a portable project test or an existing Xcode test product tree."""
+    import re
+    values, rewritten = {}, []
+    it = iter(args)
+    for arg in it:
+        if arg in ('-project', '-scheme', '-derivedDataPath', '-xctestrun', '-destination',
+                   '-jobs', '-parallel-testing-enabled', '-resultBundlePath'):
+            value = next(it, None)
+            if not value or arg in values:
+                return
+            values[arg] = value
+            rewritten.extend([arg, {'-derivedDataPath': 'DerivedData', '-resultBundlePath': 'tests.xcresult',
+                                    '-xctestrun': 'Products/' + Path(value).name}.get(arg, value)])
+        elif arg in ('test', 'test-without-building', 'CODE_SIGNING_ALLOWED=NO', '-quiet') or arg.startswith(
+                ('-only-testing:', '-skip-testing:')):
+            rewritten.append(arg)
+        else:
+            return
+    result = Path(values.get('-resultBundlePath', '.'))
+    if result.exists() or result.is_symlink() or result.suffix != '.xcresult' or not result.parent.is_dir():
+        return
+    if values.get('-parallel-testing-enabled', 'NO') != 'NO':
+        return
+    if '-parallel-testing-enabled' not in values:
+        rewritten.extend(['-parallel-testing-enabled', 'NO'])
+    if '-xctestrun' in values:
+        spec = Path(values['-xctestrun']).resolve()
+        if ('test-without-building' not in args or spec.suffix != '.xctestrun' or not spec.is_file()
+                or spec.parent.parts[-2:] != ('Build', 'Products') or not spec.is_relative_to(Path.cwd())):
+            return
+        return rewritten, result, [(spec.parent, 'Products')]
+    if ('test' not in args or values.get('-project') != project or '-scheme' not in values
+            or 'CODE_SIGNING_ALLOWED=NO' not in args):
+        return
+    # Include working-tree edits. Never copy .git, the whole checkout, or a dependency store.
+    paths = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+                                     '--', project, *roots]).decode().split('\0')
+    # Xcode's declared package inputs are required even when node_modules is ignored.
+    pbx = (Path(project) / 'project.pbxproj').read_text()
+    paths += re.findall(r'\$\(SRCROOT\)/(node_modules/[^"\n]+)"', pbx)
+    files = []
+    for name in sorted(set(paths) - {''}):
+        path = Path(name)
+        if not path.exists() and not path.is_symlink():
+            if name.startswith('node_modules/'):
+                return
+            continue
+        if (not path.is_file() or not path.resolve().is_relative_to(Path.cwd())
+                or '..' in path.parts or path.is_absolute() or path.name.startswith('.env')
+                or path.suffix in ('.key', '.p12', '.pem', '.mobileprovision')):
+            return
+        files.append((path, name))
+    return rewritten, result, files
+
+
+def send_tree(stream, files):
+    with tempfile.TemporaryFile() as data:
+        with tarfile.open(fileobj=data, mode='w:gz', compresslevel=2) as archive:
+            for path, name in files:
+                archive.add(path, arcname=name)
+        stream.write(f'{data.tell()}\n'.encode())
+        data.seek(0)
+        shutil.copyfileobj(data, stream)
+        stream.flush()
+
+
+def receive_tree(stream, root):
+    size = int(stream.readline(32))
+    if size <= 0:
+        raise ValueError('invalid archive length')
+    with tempfile.TemporaryFile() as data:
+        while size:
+            chunk = stream.read(min(size, 1024 * 1024))
+            if not chunk:
+                raise EOFError('incomplete transfer')
+            data.write(chunk)
+            size -= len(chunk)
+        data.seek(0)
+        with tarfile.open(fileobj=data, mode='r:gz') as archive:
+            archive.extractall(root, filter='data')
+
+
+def worker_test(args, target, keep):
+    """One SSH session owns the upload, Xcode process, lease and result download."""
+    import threading
+    lease = Lease()
+    proc = None
+
+    # The client keeps stdin open after the upload. EOF means the caller was lost.
+    def disconnected():
+        os.read(0, 1)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+    threading.Thread(target=disconnected, daemon=True).start()
+    try:
+        grant = lease.request(*target, 'test-pool remote XCTest', os.getpid(), keep)
+        env = dict(os.environ, **grant.get('environment', {}))
+        print(json.dumps({'address': grant['device']['address']}), flush=True)
+        proc = subprocess.Popen(xctest_command('xcodebuild', use_grant(args, grant)), env=env,
+                                stdin=subprocess.DEVNULL, stdout=sys.stderr, start_new_session=True)
+        return proc.wait()
+    finally:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        if proc and proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        lease.cancel()
+
+
+def worker():
+    request = json.loads(sys.stdin.buffer.readline())
+    model, runtime = request['target']
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(os.path.join(STATE_DIR, 'remote.lock'), 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if not simlock_up() or pressure_level() != 1:
+            return
+        info = json.loads(subprocess.check_output(['simlock', '--local', 'status', '--json'], timeout=10))
+        if (info['leases'] or info['queueDepth'] or info['capacity']['global']['reserved']
+                or info['capacity']['memoryPressure']['step'] != 'none'
+                or info['load']['disk']['freeBytes'] < 12 * 2**30
+                or runtime not in simlock_catalog().get(model, [])
+                or request['xcode'] != subprocess.check_output(['xcodebuild', '-version'], timeout=10).decode()):
+            return
+        with tempfile.TemporaryDirectory(prefix='test-pool-') as folder:
+            os.chdir(folder)
+            print('ready', flush=True)
+            receive_tree(sys.stdin.buffer, folder)
+            status = worker_test(request['args'], request['target'], request['keep'])
+            bundle = Path('tests.xcresult')
+            print(json.dumps({'status': status, 'bundle': bundle.is_dir()}), flush=True)
+            if bundle.is_dir():
+                send_tree(sys.stdout.buffer, [(bundle, bundle.name)])
+
+
+def enrolled_project():
+    policy = Path(STATE_DIR) / 'remote.json'
+    if not policy.exists():
+        return
+    try:
+        common, prefix = subprocess.check_output(
+            ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir', '--show-prefix'],
+            stderr=subprocess.DEVNULL, text=True).splitlines()
+        repo = json.loads(policy.read_text()).get(common)
+        if not prefix and repo and Path(repo['project']).is_dir():
+            if os.getenv('TEST_POOL_FULL') == '1':
+                repo.pop('keep', None)
+            return repo
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return
+
+
+def overflow(args, target, busy, job_id, repo):
+    """Only consider trusted clones configured on this Mac. Never replay a dispatched test."""
+    import shlex
+    mode = os.getenv('TEST_POOL_HOST', 'auto')
+    if (mode == 'local' or os.getenv('DEVELOPER_DIR')
+            or any(k.startswith(('SIMCTL_CHILD_', 'TEST_RUNNER_')) for k in os.environ)):
+        return
+    try:
+        if mode != 'remote' and not busy and pressure_level() == 1:
+            status = simlock_status() or {}
+            if not (status.get('running') or status.get('queueDepth') or status.get('leases')):
+                return
+        plan = remote_inputs(args, repo['project'], repo['inputs'])
+        if not plan:
+            return
+        rewritten, result, files = plan
+        host = (Path(HOME) / '.simlock/worker-host').read_text().strip()
+        if not host or host.startswith('-') or any(c.isspace() for c in host):
+            return
+        request = {'args': rewritten, 'target': target, 'keep': repo.get('keep', []),
+                   'xcode': subprocess.check_output([real_tool('xcodebuild'), '-version'], timeout=10).decode()}
+        # Send this same lease implementation with each job. No remote checkout or service to keep in sync.
+        code = Path(__file__).read_text()
+        command = ('export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/opt/homebrew/bin:$PATH"; '
+                   'exec python3 -IS -u -c ' + shlex.quote(
+                       "import sys,json; __name__='remote'; exec(json.loads(sys.stdin.buffer.readline())); worker()"))
+        ssh = subprocess.Popen(['ssh', '-T', '-oForwardAgent=no', '-oBatchMode=yes', '-oConnectTimeout=5',
+                                '-oServerAliveInterval=15', '-oServerAliveCountMax=3', host, command],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        say('remote preparation unavailable')
+        return
+    try:
+        try:
+            ssh.stdin.write(json.dumps(code).encode() + b'\n')
+            ssh.stdin.write(json.dumps(request).encode() + b'\n')
+            ssh.stdin.flush()
+        except BrokenPipeError:
+            say('remote connection failed before dispatch')
+            return
+        if not select.select([ssh.stdout], [], [], 30)[0] or ssh.stdout.readline() != b'ready\n':
+            say('remote worker unavailable')
+            return
+        say(f'#{job_id} remote {target[0]} ({target[1]}) on {host}')
+        with Locked() as state:
+            job = next(j for j in state['jobs'] if j['id'] == job_id)
+            job.update(state='remote', started=time.time())
+        send_tree(ssh.stdin, files)
+        grant = json.loads(ssh.stdout.readline())
+        with Locked() as state:
+            remember_grant(state, grant['address'], target, time.time())
+        reply = json.loads(ssh.stdout.readline())
+        if reply['bundle']:
+            with tempfile.TemporaryDirectory(dir=result.parent) as folder:
+                receive_tree(ssh.stdout, folder)
+                if result.exists():
+                    sys.exit('test-pool: result path already exists')
+                (Path(folder) / 'tests.xcresult').rename(result)
+        if ssh.wait() or (not reply['status'] and not reply['bundle']):
+            sys.exit('test-pool: remote result incomplete')
+        sys.exit(reply['status'] if reply['status'] >= 0 else 128 - reply['status'])
+    except (EOFError, OSError, ValueError, tarfile.TarError) as error:
+        sys.exit(f'test-pool: remote transfer failed, test not replayed: {error}')
+    finally:
+        if ssh.poll() is None:
+            ssh.terminate()
+            try:
+                ssh.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ssh.kill()
+                ssh.wait()
+        with Locked() as state:
+            state['jobs'] = [j for j in state['jobs'] if j['id'] != job_id or j['state'] != 'remote']
 
 
 def wrap(tool, args):
@@ -642,18 +949,24 @@ def wrap(tool, args):
                 procs = processes(state, pid)
                 state['seq'] += 1
                 job_id = state['seq']
+                prune(state, procs, config, time.time())
+                busy = any(j['state'] != 'remote' and j['classes'].get('leased') for j in state['jobs'])
                 state['jobs'].append({'id': job_id, 'state': 'leasing', 'owners': [identity(pid, procs)],
                                       'parent': None, 'idle_since': None, 'classes': need['classes'],
                                       'devices': [f'simlock:{target[0]} ({target[1]})'], 'label': need['label'],
                                       'cwd': os.getcwd(), 'queued': queued, 'started': None})
-            grant = lease.request(*target, f'test-pool #{job_id} {need["label"]}', pid)
+            project = enrolled_project() or {}
+            if not need['destinations'][0].get('id'):
+                if project and (tool == 'xcodebuild' or args[:1] == ['xcodebuild']):
+                    overflow(args if tool == 'xcodebuild' else args[1:], target, busy, job_id, project)
+                if os.getenv('TEST_POOL_HOST') == 'remote':
+                    sys.exit('test-pool: remote execution required but unavailable')
+            grant = lease.request(*target, f'test-pool #{job_id} {need["label"]}', pid, project.get('keep'))
             address = grant['device']['address'].upper()
             args = use_grant(args, grant)
             with Locked() as state:
                 now = time.time()
-                grants = {u: g for u, g in state.get('grants', {}).items() if now - g[2] < GRANT_DAYS * 86400}
-                grants[address] = [target[0], target[1], now]
-                state['grants'] = grants
+                remember_grant(state, address, target, now)
                 job = next(j for j in state['jobs'] if j['id'] == job_id)
                 job.update(state='waiting', devices=[address])
         while True:
@@ -704,7 +1017,8 @@ def wrap(tool, args):
         sys.exit(128 + sig)
     if reported:
         say(f'#{job_id} started after {int(time.time() - queued)}s')
-    exec_real(tool, args, job_id, grant and grant.get('environment'))
+    exec_real(tool, args, job_id, grant and grant.get('environment'),
+              xctest=bool(grant) or need['label'].endswith('xcodebuild build-for-testing'))
 
 
 # --- test-pool -----------------------------------------------------------------------------------------------------

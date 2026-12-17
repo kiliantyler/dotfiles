@@ -33,6 +33,16 @@ nap() { [ -d "$FAKE_DIR" ] || exit 1; read -r -t 0.05 -u 9; }
 FAKE = r'''#!/opt/homebrew/bin/bash
 trap 'trap - INT; kill -INT $$' INT  # die of SIGINT like a real tool, not only after the sleeping child does
 [ "$1 $2" = "simctl list" ] && exec cat "$FAKE_DIR/devices.json"
+if [ "$1" = -version ] && [ -f "$FAKE_DIR/xcode" ]; then exec cat "$FAKE_DIR/xcode"; fi
+if [ "$FAKE_TAG" = worker ]; then
+    [ ! -f .env ] || exit 80
+    mkdir tests.xcresult
+    if [ "$1" = test ]; then
+        cp Source.swift tests.xcresult/evidence || exit 81
+    else
+        cp "$3" tests.xcresult/evidence || exit 82
+    fi
+fi
 tag=${FAKE_TAG:-${PWD##*/}}
 if [ -n "${FAKE_ECHO:-}" ]; then printf '%s\n' "$0" "$@" "$PWD" "${TEST_POOL_JOB:-}"; cat; exit 7; fi
 printf '%s\n' "$@" > "$FAKE_DIR/args-$tag"
@@ -46,8 +56,10 @@ exit "${FAKE_STATUS:-0}"
 SIMLOCK = r'''#!/opt/homebrew/bin/bash
 echo "$*" >> "$FAKE_DIR/simlock-calls"
 case "$1 $2" in
+  "--local status") exec echo '{"load":{"disk":{"freeBytes":30000000000}},"leases":[],"capacity":{"global":{"reserved":0},"memoryPressure":{"step":"none"}},"queueDepth":0}' ;;
   "--local catalog") exec cat "$FAKE_DIR/catalog.json" ;;
-  "status --json") exec echo '{"leases":[{}],"capacity":{"ios":{"running":1,"maxRunning":2}},"queueDepth":0}' ;;
+  "status --json") [ ! -f "$FAKE_DIR/idle" ] || exec echo '{"leases":[],"capacity":{"ios":{"running":0}},"queueDepth":0}'
+                   exec echo '{"leases":[{}],"capacity":{"ios":{"running":1,"maxRunning":2}},"queueDepth":0}' ;;
 esac
 while [ $# -gt 0 ]; do case $1 in --device) model=$2 ;; --os) os=$2 ;; --bind-pid) bound=$2 ;; esac; shift; done
 log() { echo "$*" >> "$FAKE_DIR/simlock-events"; }
@@ -85,7 +97,7 @@ class Pool(unittest.TestCase):
         (self.fake / 'catalog.json').write_text(json.dumps(CATALOG))
         (real / 'simlock').write_text(SIMLOCK)
         (real / 'simlock').chmod(0o755)
-        (real / 'sysctl').write_text(f'#!/bin/sh\ncat {self.fake}/pressure\n')
+        (real / 'sysctl').write_text(f'#!/bin/sh\nif [ "$FAKE_TAG" = worker ]; then echo 1; else cat {self.fake}/pressure; fi\n')
         (real / 'sysctl').chmod(0o755)
         bin_dir = self.root / 'agent-bin'
         bin_dir.mkdir()
@@ -563,3 +575,116 @@ class SimlockRoute(Pool):
         self.until_started('build')
         self.assertEqual([j['classes'] for j in json.loads(self.pool('status', '--json'))['jobs']], [{'build': 1}])
         self.assertEqual(self.leases(), [])
+
+
+class RemoteRoute(Pool):
+    """Run the transport and worker over pipes, with fake SSH and Xcode."""
+
+    def setUp(self):
+        super().setUp()
+        self.simlock_daemon()
+        home = Path(self.env['HOME'])
+        (home / '.simlock/worker-host').write_text('worker\n')
+        (self.fake / 'xcode').write_text('example')
+        self.repo = self.root / 'checkouts/run'
+        self.repo.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q'], cwd=self.repo, env=self.env, timeout=CEILING, check=True)
+        project = self.repo / 'Example.xcodeproj'
+        project.mkdir()
+        (project / 'project.pbxproj').write_text('example')
+        (self.repo / 'Source.swift').write_text('current edits')
+        (self.repo / '.env').write_text('not a build input')
+        policy = home / '.local/state/test-pool/remote.json'
+        policy.write_text(json.dumps({str(self.repo.resolve() / '.git'): {
+            'project': project.name, 'inputs': ['Source.swift'], 'keep': ['web', 'store']}}))
+        (self.root / 'real/python3').symlink_to(SCRIPT.read_text().split()[0][2:])
+        ssh = self.root / 'real/ssh'
+        ssh.write_text(r'''#!/bin/bash
+echo connected >> "$FAKE_DIR/ssh"
+[ -f "$FAKE_DIR/offline" ] && exit 255
+export PATH="$FAKE_DIR/../real:/usr/bin:/bin" FAKE_TAG=worker
+for command in "$@"; do :; done
+eval "${command#*; }"
+''')
+        ssh.chmod(0o755)
+        self.args = ('test', '-scheme', 'Example', '-project', project.name, '-derivedDataPath', 'data',
+                     'CODE_SIGNING_ALLOWED=NO', '-destination', 'platform=iOS Simulator,name=iPhone',
+                     '-resultBundlePath', 'local.xcresult')
+
+    def test_pressure_routes_current_sources_and_returns_failed_bundle_without_local_retry(self):
+        (self.fake / 'idle').touch()
+        (self.fake / 'pressure').write_text('2')
+        (self.fake / 'gates/run').touch()
+        (self.fake / 'gates/worker').touch()
+        run = self.start('run', 'xcodebuild', *self.args, FAKE_STATUS='65')
+        self.assertEqual(run.wait(CEILING), 65)
+        self.assertEqual((self.repo / 'local.xcresult/evidence').read_text(), 'current edits')
+        self.assertEqual(set(self.started()), {'worker'})
+        self.assertIn('-DVTSimulatorSetLocation=/simlock-set', (self.fake / 'args-worker').read_text())
+        self.assertIn('ended ', (self.fake / 'simlock-events').read_text())
+
+    def test_idle_host_keeps_its_build_with_bounded_jobs_and_requested_simulator_services(self):
+        (self.fake / 'idle').touch()
+        run = self.start('run', 'xcodebuild', *self.args, '-jobs', '8')
+        self.until_started('run')
+        args = (self.fake / 'args-run').read_text().splitlines()
+        self.assertEqual(args[args.index('-jobs') + 1], '2')
+        self.assertIn('--mode slim --except web,store', (self.fake / 'simlock-calls').read_text())
+        self.assertFalse((self.fake / 'ssh').exists())
+        self.finish(run)
+
+    def test_busy_local_worker_sends_prebuilt_products_without_rebuilding(self):
+        products = self.repo / 'Build/Products'
+        products.mkdir(parents=True)
+        (products / 'spec.xctestrun').write_text('prebuilt')
+        (self.fake / 'gates/worker').touch()
+        run = self.start('run', 'xcodebuild', 'test-without-building', '-xctestrun',
+                         str(products / 'spec.xctestrun'), *self.args[-4:])
+        self.assertEqual(run.wait(CEILING), 0)
+        self.assertEqual((self.repo / 'local.xcresult/evidence').read_text(), 'prebuilt')
+
+    def test_unavailable_worker_keeps_original_local_lease_route(self):
+        (self.fake / 'offline').touch()
+        run = self.start('run', 'xcodebuild', *self.args)
+        self.until_started('run')
+        self.assertTrue((self.fake / 'ssh').exists())
+        self.assertIn('-DVTSimulatorSetLocation=/simlock-set', (self.fake / 'args-run').read_text())
+        self.finish(run)
+
+    def test_other_clones_never_contact_the_worker(self):
+        other = self.repo.parent / 'other'
+        other.mkdir()
+        subprocess.run(['git', 'init', '-q'], cwd=other, env=self.env, timeout=CEILING, check=True)
+        shutil.copytree(self.repo / 'Example.xcodeproj', other / 'Example.xcodeproj')
+        run = self.start('other', 'xcodebuild', *self.args)
+        self.until_started('other')
+        self.assertFalse((self.fake / 'ssh').exists())
+        self.finish(run)
+
+    def test_disconnect_stops_remote_xcode_and_returns_its_lease(self):
+        run = self.start('run', 'xcodebuild', *self.args)
+        self.until_started('worker')
+        run.kill()
+        run.wait(CEILING)
+        self.until(lambda: 'ended ' in (self.fake / 'simlock-events').read_text(), 'remote lease release')
+        self.assertFalse((self.repo / 'local.xcresult').exists())
+
+
+class SimulatorPriority(unittest.TestCase):
+    def test_only_the_granted_boot_is_lowered_and_automation_is_spared(self):
+        import runpy
+        from unittest.mock import patch
+        lower = runpy.run_path(str(SCRIPT))['lower_simulator_priority']
+        table = {20: (1, 0, None, 'launchd_sim'), 21: (20, 0, None, 'photoanalysisd'),
+                 10: (1, 0, None, 'launchd_sim'), 11: (10, 0, None, 'SpringBoard'),
+                 12: (10, 0, None, 'photoanalysisd'), 13: (12, 0, None, 'helper')}
+        with tempfile.TemporaryDirectory() as root:
+            grant = {'device': {'address': PAD}, 'environment': {'SIMLOCK_IOS_DEVICE_SET': root}}
+            boots = [subprocess.CompletedProcess([], 0, f'launchd_sim {root}/{device}/data/boot.plist')
+                     for device in (PHONE, PAD)]
+            with (patch.dict(lower.__globals__, processes=lambda _: table, say=lambda _: None),
+                  patch.object(subprocess, 'run', side_effect=boots),
+                  patch.object(os, 'getpriority', return_value=0),
+                  patch.object(os, 'setpriority') as change):
+                lower(grant)
+            self.assertEqual([call.args[1] for call in change.call_args_list], [12, 13])

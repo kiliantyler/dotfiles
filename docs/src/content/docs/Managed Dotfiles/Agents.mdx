@@ -67,7 +67,7 @@ The table at the top of the template records what each agent has, so far only wh
 
 Agents write URLs as clickable links rather than inline code, link Kanvil tickets directly in chat, and skip T3 Code's issue sidebar for those tickets.
 
-For interactive iOS checks, T3 agents prefer the [Simlock pool](/management-tools/mise#simlock-for-t3-code) when it offers a compatible device. They return the lease after the check. Local XCTest uses the project runner or queue to acquire one local lease. A gateway can place Device panel sessions on another Mac. Keep explicit selectors on their original host.
+For interactive iOS checks, T3 agents prefer the [Simlock pool](/management-tools/mise#simlock-for-t3-code) when it offers a compatible device. They return the lease after the check. XCTest uses the project runner or queue to acquire one lease on the Mac running Xcode. A gateway can place Device panel sessions on another Mac. Keep explicit selectors on their original host.
 
 If T3 Device capture is unavailable or its retry fails, the shared instructions explicitly authorize local XCTest and `xcrun simctl` to capture screenshots and motion without another prompt. Simlock remains mandatory. After returning the T3 lease, the agent waits for a new lease from the runner or wrapper and targets only that lease’s simulator and device set while it is active. An unleased simulator is never a fallback. Physical devices still require separate approval.
 
@@ -93,7 +93,7 @@ In a fresh Xenon Sync worktree, agents prepare the local SQLx test cache from `s
 
 ## Apple build and test queue
 
-Agents in several worktrees share one Mac, so their Xcode builds and tests share one queue. `~/.local/agent-bin` holds `xcodebuild`, `xcrun` and `swift` links to `~/.local/bin/test-pool`. Only agent shells put that folder first on `PATH`, Node and pnpm child processes included, so a person's shell, Xcode and hosted CI never see the queue. The wrapper sorts each command, waits for its turn, then execs the real tool in the same process. The tool keeps the PID, arguments, working directory, output, exit status and signals, and writes its build products and result bundles where it always does.
+Agents in several worktrees share one Mac, so their Xcode builds and tests share one queue. `~/.local/agent-bin` holds `xcodebuild`, `xcrun` and `swift` links to `~/.local/bin/test-pool`. Only agent shells put that folder first on `PATH`, Node and pnpm child processes included, so a person's shell, Xcode and hosted CI never see the queue. For local runs, the wrapper sorts each command, waits for its turn, then execs the real tool in the same process. The local tool keeps its PID, working directory, output, exit status and signals. It writes products and results at the requested paths.
 
 | Class | Commands | Default limit |
 |---|---|---|
@@ -110,12 +110,33 @@ Agents in several worktrees share one Mac, so their Xcode builds and tests share
 
 ### Simulators
 
-The queue picks no simulators. Two routes keep tests off each other's devices.
+The queue coordinates named simulator tests through Simlock. Xcode test builds use at most two compile jobs. Build-for-testing and queue-leased Xcode tests run at utility priority with throttled disk I/O. On a private Simlock device, the queue matches the granted device directory to its simulator process and lowers the priority of boot services. It leaves launchd, the application, the UI test runner and core UI services at their usual priority. These are scheduling preferences. They impose no fixed CPU or memory ceiling.
 
-- **Simlock route.** When the [Simlock worker](/management-tools/mise#simlock-for-t3-code) is already running, a `test` or `test-without-building` with exactly one destination that names an iOS simulator in Simlock's catalog (`platform=iOS Simulator,name=<model>[,OS=<version>|latest]`) leases that model and runtime from Simlock, the pool T3's Device panel uses. The wrapper starts `simlock --local lease --bind-pid <its own PID>`, reads the grant, and runs the tool with `-destination platform=iOS Simulator,id=<leased UDID>` and `-DVTSimulatorSetLocation=<Simlock's device set>` (Xcode 27 or later). The lease helper runs in its own process group so it can release the device even when the agent tears down the entire test command group. It watches the Xcode process until it exits, regardless of the test result. The lease comes before the queue, so a test waiting on Simlock holds nothing here, and a running job never waits on Simlock. A busy pool keeps the command waiting; a lease Simlock refuses fails the command rather than falling back. Each lease is the agent's own: the wrapper never reuses a T3 session's device.
+- **Local Simlock route.** When the [Simlock worker](/management-tools/mise#simlock-for-t3-code) is already running, a `test` or `test-without-building` with exactly one destination that names an iOS simulator in Simlock's catalog (`platform=iOS Simulator,name=<model>[,OS=<version>|latest]`) leases that model and runtime from Simlock, the pool T3's Device panel uses. The wrapper starts `simlock --local lease --bind-pid <its own PID>`, reads the grant, and runs the tool with `-destination platform=iOS Simulator,id=<leased UDID>` and `-DVTSimulatorSetLocation=<Simlock's device set>` (Xcode 27 or later). The lease helper runs in its own process group so it can release the device even when the agent tears down the entire test command group. It watches the Xcode process until it exits, regardless of the test result. The lease comes before the queue, so a test waiting on Simlock holds nothing here, and a running job never waits on Simlock. A busy pool keeps the command waiting; a lease Simlock refuses fails the command rather than falling back. Each lease is the agent's own: the wrapper never reuses a T3 session's device.
 - **Focused reruns.** The queue remembers for 30 days the model and runtime of each device it leased. A rerun whose `id=` names such a device, read from an earlier result bundle after Simlock retired it, leases that model and runtime again. Any other UDID stays as written.
 - **Own route.** Everything else keeps its destination: a pinned UDID, a custom `-DVTSimulatorSetLocation`, several destinations, other platforms, a model or runtime Simlock does not offer, or no Simlock running. Two agent jobs never use one simulator at once, whether they name it or give its UDID. A device another job leased through the shared pool protocol (`/tmp/ios-simulator-pool-$EUID`, Talaria's `ios-simulator-pool`) waits until that lease ends; a lease held by the caller's own job is not a second one. The queue never boots, erases or leases a device itself.
 - **Build for testing** keeps its destination. When the destination is a UDID, the build also keeps one simulator slot for its caller, the shell or Node process that ran it, until that caller's next `test-without-building` starts or the caller exits (120 seconds of idle at most). A runner that times its launch from spawn, like Talaria's `xctest-launch`, never spends that time in the queue. A build for a named simulator keeps no slot: its tests lease from Simlock.
+
+### Overflow to a second Mac
+
+The first named simulator test normally stays on this Mac. When the local worker is occupied, another test is requesting its lease, or macOS reports memory pressure, the queue can send an eligible job to the [second Mac](/management-tools/mise#additional-mac-worker). This uses SSH and that Mac's local Simlock worker. No second lease is taken here. A busy or unreachable worker leaves the job in the local queue. A dispatched test is never replayed automatically.
+
+Enroll only trusted clones on a trusted worker. In the private runtime file `~/.local/state/test-pool/remote.json`, map the output of `git rev-parse --path-format=absolute --git-common-dir` to a project and its required build inputs. Linked worktrees share that key. Remove the entry to disable offloading.
+
+```json
+{
+  "/path/to/checkout/.git": {
+    "project": "Example.xcodeproj",
+    "inputs": ["Sources", "Tests", "Config", "Package.resolved"],
+    "keep": ["widgets", "search", "icloud", "store", "web", "photos", "messaging", "connectivity", "telemetry", "mdm", "other"]
+  }
+}
+```
+
+- The optional `keep` list requests Simlock slim mode for this project's leases on either Mac. List the service categories the app needs. This example omits Siri, Health, personal information sync, family services and bundled app services on Simlock 0.11. Use `TEST_POOL_FULL=1` to use the worker's default mode instead. Leave out `keep` for projects that need every service.
+- Run from the repository root. Use an unsigned `xcodebuild test` with a project, scheme and named iOS simulator or `test-without-building` with an in-tree `Build/Products/*.xctestrun`. Both need a new `-resultBundlePath`. Project builds send current Git files, including non-ignored edits and new files in the listed inputs and project, plus declared node_modules inputs. Review those paths for private data. Prebuilt tests send the products tree instead. Build-for-testing remains local so its caller can reuse the binaries.
+- The worker checks Xcode, runtime, pressure and free space, serializes SSH jobs and uses a disposable directory. It streams Xcode logs and returns the result bundle even on test failure. Disconnecting stops the remote job. Explicit device IDs, custom device sets, host-dependent options and unenrolled clones stay local.
+- Use `TEST_POOL_HOST=local` for local services, captures or machine-specific inputs. Use `TEST_POOL_HOST=remote` to require the second Mac for an eligible named test. `test-pool status` shows a dispatched job as `remote`. Check the worker's Simlock history for lease returns.
 
 ### Tuning and visibility
 

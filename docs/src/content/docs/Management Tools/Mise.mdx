@@ -32,8 +32,19 @@ package manager's shell wrapper can hide its metadata. Join with a dedicated
 worker token and `ws://127.0.0.1:14700`. Start with one running iOS device,
 no prewarming and no runtime downloads. Verify an actual lease on that worker
 with `simlock --gateway worker list`. A device's catalog version can differ
-from its leased runtime. Xcode tests stay local. The gateway can offload
-compatible Device panel sessions, including app installation and input.
+from its leased runtime. The gateway places compatible Device panel sessions.
+The [Apple test queue](/managed-dotfiles/agents#overflow-to-a-second-mac) can also send enrolled XCTest jobs over SSH.
+The worker needs noninteractive SSH, Homebrew Python 3.14 or later on PATH, a matching Xcode and access to build dependencies.
+
+For memory-intensive suites, start with one simulator on each Mac. Charge 12 GiB against each worker's Simlock budget per iOS device and pause new devices at the first macOS memory warning. Simlock uses the estimate to decide when to admit a new device. Check that the budget can fit one device and that no leases or reservations are active before restarting each worker.
+
+```sh
+simlock --local config set capacity.config.ramBudget.iosBytesPerDevice 12884901888
+simlock --local config set capacity.config.limits.ios.maxRunning 1
+simlock --local config set memoryPressure.pauseNewDevices.level warn
+simlock --local daemon restart
+simlock --local daemon status
+```
 
 To retire the tunnel, run `launchctl bootout gui/$(id -u)/dev.kilian.simlock-uplink`,
 remove the alias file and reapply the plist target.
