@@ -1322,12 +1322,13 @@ def observe_startup(parent, job, wait_ms, bundle, gate, device, gate_ms):
     import re
     staging = Path(bundle) / 'Staging'
     watch = os.getenv('TEST_POOL_WATCH_SPRINGBOARD') == '1'
+    app = os.getenv('TEST_POOL_WATCH_APP', '').encode()
     marker = Path(bundle + '.springboard.json')
-    row = dict(job=job, waitMs=wait_ms, gateMs=gate_ms, springboardStalls=0)
+    row = dict(job=job, waitMs=wait_ms, gateMs=gate_ms, springboardStalls=0, appStalls=0)
     startup = re.compile(rb'^(\d\d):(\d\d):(\d\d)\.(\d{3}) \S+ (?:\S+: )?'
                          rb'(Installing app at path:|Installed app at path:|Notifying test runner ready)')
     case = re.compile(rb"^Test Case '-\[(\w+)\.(\w+) (\w+)\]' (started|passed|failed|skipped)")
-    stall = re.compile(rb'^\d\d:\d\d:\d\d\.\d{3} \S+ com\.apple\.springboard failed to quiesce within \d+s')
+    stall = re.compile(rb'^\d\d:\d\d:\d\d\.\d{3} \S+ (\S+) failed to quiesce within \d+s')
     offsets, active, times = {}, {}, {}
     # A missing marker must never serialize whole suites.
     deadline = time.monotonic() + 180
@@ -1358,14 +1359,20 @@ def observe_startup(parent, job, wait_ms, bundle, gate, device, gate_ms):
                             name = b'/'.join(match.groups()[:3]).decode('ascii')
                             if match[4] == b'started':
                                 if path not in active or active[path][0] != name:
-                                    active[path] = (name, set())
+                                    active[path] = (name, {})
                             else:
                                 active.pop(path, None)
-                        if path in active and stall.match(line):
-                            stamps = active[path][1]
+                        if path in active and (match := stall.match(line)):
+                            if match[1] == b'com.apple.springboard':
+                                counter = 'springboardStalls'
+                            elif match[1] == app:
+                                counter = 'appStalls'
+                            else:
+                                continue
+                            stamps = active[path][1].setdefault(counter, set())
                             if line[:12] not in stamps:
                                 stamps.add(line[:12])
-                                row['springboardStalls'] += 1
+                                row[counter] += 1
                                 changed = True
             except OSError:
                 active.pop(path, None)
@@ -1376,11 +1383,16 @@ def observe_startup(parent, job, wait_ms, bundle, gate, device, gate_ms):
             with Locked() as state:
                 rows = [r for r in state.get('timings', []) if r['job'] != job]
                 state['timings'] = [*rows[-99:], row]
-            if watch and len(active) == 1:
-                name, stamps = next(iter(active.values()))
-                if len(stamps) >= 2 and os.getppid() == parent:
+            if len(active) == 1:
+                name, counts = next(iter(active.values()))
+                app_stalled = len(counts.get('appStalls', ())) >= 2
+                board_stalled = watch and len(counts.get('springboardStalls', ())) >= 2
+                if (app_stalled or board_stalled) and os.getppid() == parent:
+                    receipt = dict(test=name, device=device)
+                    if app_stalled:
+                        receipt['source'] = 'application'
                     with marker.open('x') as output:
-                        json.dump(dict(test=name, device=device), output)
+                        json.dump(receipt, output)
                     if os.getppid() == parent:
                         os.kill(parent, signal.SIGINT)
                     # Let Xcode close its result bundle before escalating.

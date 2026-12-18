@@ -505,24 +505,36 @@ class SimlockRoute(Pool):
         self.finish(first, second, third)
 
     def test_repeated_springboard_timeouts_stop_only_the_active_opted_in_case(self):
-        run = self.named('watch', TEST_POOL_WATCH_SPRINGBOARD='1')
+        self.check_stalls('com.apple.springboard', 'springboardStalls', {})
+
+    def test_only_repeated_timeouts_for_the_same_app_stop_the_case(self):
+        self.check_stalls('org.example.browser', 'appStalls', {'source': 'application'},
+                          TEST_POOL_WATCH_APP='org.example.browser')
+
+    def check_stalls(self, process, counter, extra, **env):
+        run = self.named('watch', TEST_POOL_WATCH_SPRINGBOARD='1', **env)
         self.until_started('watch')
         _, address, *_ = self.granted(1)
         log = self.session_log('watch')
-        stall = "01:02:03.000 Runner[1:2] com.apple.springboard failed to quiesce within 60s\n"
+        stall = f"01:02:03.000 Runner[1:2] {process} failed to quiesce within 60s\n"
+        other = 'com.apple.springboard' if env else 'org.example.browser'
         log.write_text("Test Case '-[XenonUITests.Suite testFirst]' started.\n" + stall +
                        "Test Case '-[XenonUITests.Suite testFirst]' passed (63 seconds).\n"
-                       "Test Case '-[XenonUITests.Suite testSecond]' started.\n" + stall + stall)
-        self.until(lambda: any(row.get('springboardStalls') == 2 for row in json.loads(self.pool('timings'))),
+                       "Test Case '-[XenonUITests.Suite testSecond]' started.\n" + stall + stall +
+                       "01:03:03.000 Runner[1:2] org.example.browser.widget failed to quiesce within 60s\n" +
+                       f"01:04:03.000 Runner[1:2] {other} failed to quiesce within 60s\n")
+        self.until(lambda: any(row.get(counter) == 2 for row in json.loads(self.pool('timings'))),
                    'two separate cases with one stall each')
         self.assertIsNone(run.poll())
         with log.open('a') as out:
-            out.write(stall.replace('01:02:', '01:03:'))
+            out.write(stall.replace('01:02:', '01:05:'))
         self.assertEqual(run.wait(CEILING), -signal.SIGINT)
         self.until_ended(address)
         receipt = json.loads((self.root / 'checkouts/watch/r.xcresult.springboard.json').read_text())
-        self.assertEqual(receipt, {'test': 'XenonUITests/Suite/testSecond', 'device': address})
-        self.assertEqual(json.loads(self.pool('timings'))[-1]['springboardStalls'], 3)
+        self.assertEqual(receipt, {'test': 'XenonUITests/Suite/testSecond', 'device': address, **extra})
+        row = json.loads(self.pool('timings'))[-1]
+        self.assertEqual(row[counter], 3)
+        self.assertEqual(row['springboardStalls' if env else 'appStalls'], 1 if env else 0)
 
     def test_a_busy_pool_queues_the_test_and_cancelling_withdraws_the_request(self):
         (self.fake / 'simlock-busy').touch()
