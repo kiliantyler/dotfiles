@@ -269,6 +269,8 @@ def simlock_target(need, args, config):
     if not simlock_up():
         return None
     runtimes = simlock_catalog().get(model, [])
+    if wanted in ('', 'latest', None) and '27.3' in runtimes:
+        return model, '27.3'
     if wanted and wanted != 'latest':
         runtimes = [r for r in runtimes if version(r)[:len(version(wanted))] == version(wanted)]
     return (model, max(runtimes, key=version)) if runtimes else None
@@ -1099,7 +1101,8 @@ def wrap(tool, args):
     if not need:
         exec_real(tool, args)
     config = load_config()
-    if not config['enabled']:
+    required = os.environ.pop('TEST_POOL_REQUIRE_SIMLOCK', '') == '1'
+    if not config['enabled'] and not required:
         exec_real(tool, args)
     need['hold'] = need['hold'] and os.getppid() > 1
     for sig, handler in ORIGINAL_SIGNALS.items():
@@ -1108,6 +1111,8 @@ def wrap(tool, args):
     pid, queued, job_id, reported, lease, grant = os.getpid(), time.time(), None, 0, Lease(), None
     try:
         target = simlock_target(need, args, config) if 'sim' in need['classes'] else None
+        if required and (not config['enabled'] or not target):
+            sys.exit('test-pool: recovery requires a fresh Simlock lease')
         if target:
             # Simlock owns the simulator. A build for testing only builds: its test phase leases on its own.
             del need['classes']['sim']
@@ -1190,15 +1195,22 @@ def wrap(tool, args):
     if grant and '-resultBundlePath' in args:
         bundle = args[args.index('-resultBundlePath') + 1:][:1]
         if bundle and not os.path.exists(bundle[0]):
-            # exec must keep the lease-bound PID. The observer has no pipes
-            # to the caller and exits when this PID exits, even on cancellation.
-            try:
-                subprocess.Popen([sys.executable, '-IS', os.path.realpath(__file__), '_observe',
-                                  str(pid), str(job_id), str(round((now - queued) * 1000)), bundle[0]],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
-            except OSError:
-                say('startup timing unavailable')
+            # The observer inherits the locked file description. Neither the
+            # queue mutex nor the Xcode process holds it during test execution.
+            with open(Path(STATE_DIR) / 'startup.lock', 'a') as gate:
+                try:
+                    fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    say(f'#{job_id} waiting for the previous XCTest runner to start')
+                    fcntl.flock(gate, fcntl.LOCK_EX)
+                try:
+                    subprocess.Popen([sys.executable, '-IS', os.path.realpath(__file__), '_observe',
+                                      str(pid), str(job_id), str(round((now - queued) * 1000)), bundle[0],
+                                      str(gate.fileno()), address, str(round((time.time()-now)*1000))],
+                                     pass_fds=(gate.fileno(),), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                except OSError:
+                    say('startup observer unavailable')
     exec_real(tool, args, job_id, grant and grant.get('environment'),
               xctest=bool(grant) or need['label'].endswith('xcodebuild build-for-testing'))
 
@@ -1305,38 +1317,80 @@ def doctor():
     return 0 if ok else 1
 
 
-def observe_startup(parent, job, wait_ms, bundle):
-    """Read the first test session while Xcode stages it, before it is packed into the bundle."""
+def observe_startup(parent, job, wait_ms, bundle, gate, device, gate_ms):
+    """Follow this launch's staged logs without retaining application output."""
     import re
     staging = Path(bundle) / 'Staging'
-    pattern = re.compile(rb'^(\d\d):(\d\d):(\d\d)\.(\d{3}) \S+ (?:\S+: )?'
-                         rb'(Installing app at path:|Installed app at path:|Notifying test runner ready)', re.M)
-    session = None
+    watch = os.getenv('TEST_POOL_WATCH_SPRINGBOARD') == '1'
+    marker = Path(bundle + '.springboard.json')
+    row = dict(job=job, waitMs=wait_ms, gateMs=gate_ms, springboardStalls=0)
+    startup = re.compile(rb'^(\d\d):(\d\d):(\d\d)\.(\d{3}) \S+ (?:\S+: )?'
+                         rb'(Installing app at path:|Installed app at path:|Notifying test runner ready)')
+    case = re.compile(rb"^Test Case '-\[(\w+)\.(\w+) (\w+)\]' (started|passed|failed|skipped)")
+    stall = re.compile(rb'^\d\d:\d\d:\d\d\.\d{3} \S+ com\.apple\.springboard failed to quiesce within \d+s')
+    offsets, active, times = {}, {}, {}
+    # A missing marker must never serialize whole suites.
+    deadline = time.monotonic() + 180
     while os.getppid() == parent:
-        if session is None:
-            session = next(staging.glob('*/Diagnostics/*/*/Session-*.log'), None)
-        if session:
+        changed = False
+        for path in staging.glob('*/Diagnostics/*/*/Session-*.log'):
             try:
-                with session.open('rb') as log:
-                    data = log.read(512 * 1024)
+                with path.open('rb') as stream:
+                    stream.seek(offsets.get(path, 0))
+                    for line in stream:
+                        if not line.endswith(b'\n'):
+                            break
+                        offsets[path] = stream.tell()
+                        if 'startupMs' not in row and (match := startup.match(line)):
+                            h, m, s, ms, event = match.groups()
+                            stamp = ((int(h)*60 + int(m))*60 + int(s))*1000 + int(ms)
+                            times.setdefault(event, stamp)
+                            start = times.get(b'Installing app at path:')
+                            if event == b'Notifying test runner ready':
+                                deadline = 0
+                                installed = times.get(b'Installed app at path:')
+                                if start is not None and installed is not None:
+                                    row.update(installMs=(installed-start) % 86400000,
+                                               startupMs=(stamp-start) % 86400000)
+                                    changed = True
+                        if match := case.match(line):
+                            deadline = 0
+                            name = b'/'.join(match.groups()[:3]).decode('ascii')
+                            if match[4] == b'started':
+                                if path not in active or active[path][0] != name:
+                                    active[path] = (name, set())
+                            else:
+                                active.pop(path, None)
+                        if path in active and stall.match(line):
+                            stamps = active[path][1]
+                            if line[:12] not in stamps:
+                                stamps.add(line[:12])
+                                row['springboardStalls'] += 1
+                                changed = True
             except OSError:
-                return
-            if b'Notifying test runner ready' in data:
-                times = {}
-                for h, m, s, ms, event in pattern.findall(data):
-                    times.setdefault(event, ((int(h)*60 + int(m))*60 + int(s))*1000 + int(ms))
-                start = times.get(b'Installing app at path:')
-                installed = times.get(b'Installed app at path:')
-                ready = times.get(b'Notifying test runner ready')
-                if None not in (start, installed, ready):
-                    row = dict(job=job, waitMs=wait_ms, installMs=(installed-start) % 86400000,
-                               startupMs=(ready-start) % 86400000)
-                    if row['installMs'] <= row['startupMs']:
-                        with Locked() as state:
-                            state['timings'] = [*state.get('timings', [])[-99:], row]
-                return
-            if len(data) == 512 * 1024:
-                return
+                active.pop(path, None)
+        if gate is not None and time.monotonic() >= deadline:
+            os.close(gate)
+            gate = None
+        if changed:
+            with Locked() as state:
+                rows = [r for r in state.get('timings', []) if r['job'] != job]
+                state['timings'] = [*rows[-99:], row]
+            if watch and len(active) == 1:
+                name, stamps = next(iter(active.values()))
+                if len(stamps) >= 2 and os.getppid() == parent:
+                    with marker.open('x') as output:
+                        json.dump(dict(test=name, device=device), output)
+                    if os.getppid() == parent:
+                        os.kill(parent, signal.SIGINT)
+                    # Let Xcode close its result bundle before escalating.
+                    for _ in range(60):
+                        if os.getppid() != parent:
+                            return
+                        time.sleep(0.5)
+                    if os.getppid() == parent:
+                        os.kill(parent, signal.SIGKILL)
+                    return
         time.sleep(0.5)
 
 
@@ -1348,7 +1402,7 @@ def main():
         project_runner(args[1], args[2:])
     command = args[0] if args else 'status'
     if command == '_observe':
-        observe_startup(int(args[1]), int(args[2]), int(args[3]), args[4])
+        observe_startup(int(args[1]), int(args[2]), int(args[3]), args[4], int(args[5]), args[6], int(args[7]))
     elif command == 'timings':
         with Locked() as state:
             print(json.dumps(state.get('timings', []), indent=2))

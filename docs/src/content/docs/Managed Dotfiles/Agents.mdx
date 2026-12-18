@@ -164,7 +164,13 @@ test-pool timings           # recent local XCTest startup samples as JSON
 test-pool doctor            # wrappers, real tools, state, booted simulators, Simlock
 ```
 
-For local leased tests with a new `-resultBundlePath`, `test-pool timings` shows the last 100 recorded starts. Match `job` to the queue number. `waitMs` covers queue entry through admission, including the lease. `installMs` measures the first product installation and `startupMs` spans the start of that installation through XCTest runner readiness. Startup includes installation. Neither includes compilation. The observer reads Xcode’s staged session log and saves only numbers. An interrupted launch or a missing log marker can leave no sample. Timing collection never holds the lease or changes the test result.
+Named iOS destinations with no OS or with `OS=latest` prefer 27.3 when the model supports it and otherwise take the newest installed runtime. Explicit OS versions and focused reruns keep their requested runtime.
+
+Local leased tests with a new `-resultBundlePath` take turns installing and launching their runners. The next startup can begin when XCTest reports readiness or the first test starts. Tests then run concurrently. The gate also releases on exit or after 180 seconds if Xcode never logs readiness.
+
+`test-pool timings` shows up to 100 recent jobs. Match `job` to the queue number. `waitMs` covers admission including the lease, `gateMs` covers the startup gate and `installMs` measures first product installation. `startupMs` includes that install through XCTest readiness. `springboardStalls` counts distinct SpringBoard idle timeouts during test cases. Missing startup markers can leave just the stall counts and wait times. The observer reads staged logs locally and keeps only numbers in queue history.
+
+Runners that support recovery can set `TEST_POOL_WATCH_SPRINGBOARD=1`. After two distinct timeouts within one active XCTest method the observer writes the method and retired device ID beside the bundle in `.xcresult.springboard.json` and interrupts that Xcode process. It allows 30 seconds for Xcode to close the bundle before stopping the process. The runner controls focused retries. Set `TEST_POOL_REQUIRE_SIMLOCK=1` on those invocations to fail if the lease cannot be resolved. Other callers only collect timing data.
 
 Keys: `enabled`, `simlock`, `outside`, `build`, `sim`, `swift`, `total`, `warn_total`, `critical_total`, `hold_seconds`. Status names each job by tool, action, classes, devices, PID and checkout, never by its arguments. A waiting command prints one line to stderr, then one every 30 seconds. State lives in `~/.local/state/test-pool/`. Simlock is asked only when its daemon socket already answers, so a status check never starts it.
 

@@ -79,7 +79,7 @@ echo "{\"device\":{\"address\":\"$address\"},\"environment\":{\"SIMLOCK_IOS_DEVI
 while kill -0 "$bound" 2>/dev/null; do nap; done
 log ended $address
 '''.replace('@NAP@', NAP)
-CATALOG = {'platforms': [{'platform': 'ios', 'modelRuntimes': {'iPhone': ['27.1', '27.3'], 'iPad': ['26.0']}}]}
+CATALOG = {'platforms': [{'platform': 'ios', 'modelRuntimes': {'iPhone': ['27.1', '27.3', '27.4'], 'iPad': ['26.0']}}]}
 
 
 class Pool(unittest.TestCase):
@@ -463,9 +463,7 @@ class SimlockRoute(Pool):
     def test_local_runner_timing_tracks_the_first_install_and_readiness_across_midnight(self):
         run = self.named('timed')
         self.until_started('timed')
-        folder = self.root / 'checkouts/timed/r.xcresult/Staging/1_Test/Diagnostics/Action/Runner'
-        folder.mkdir(parents=True)
-        (folder / 'Session-test.log').write_text(
+        self.session_log('timed').write_text(
             "23:59:58.000 xcodebuild[1:2] id: Installing app at path: /private/Runner.app and options: {\n"
             "00:00:03.500 xcodebuild[1:2] id: Installed app at path: /private/Runner.app and options: {\n"
             "00:00:05.000 Runner[2:3] Notifying test runner ready\n"
@@ -485,10 +483,46 @@ class SimlockRoute(Pool):
         self.assertEqual(run.wait(CEILING), -signal.SIGKILL)
         self.until_ended(address)
 
-    def test_leased_tests_overlap_as_far_as_simlock_grants(self):
-        self.named('phone', 'name=iPhone')
-        self.named('pad', 'name=iPad')
-        self.until_started('phone', 'pad')
+    def session_log(self, tag):
+        path = self.root / f'checkouts/{tag}/r.xcresult/Staging/1_Test/Diagnostics/Action/Runner'
+        path.mkdir(parents=True)
+        return path / 'Session-test.log'
+
+    def test_leased_tests_overlap_after_staggered_launches(self):
+        first = self.named('phone')
+        self.until_started('phone')
+        second = self.named('pad', 'name=iPad')
+        self.granted(2)
+        self.until(lambda: (self.job(second) or {}).get('state') in ('starting', 'running'), 'startup gate')
+        self.assertNotIn('pad', self.started())
+        self.session_log('phone').write_text('00:01:02.003 Runner[2:3] Notifying test runner ready\n')
+        self.until_started('pad')
+        third = self.named('another')
+        self.granted(3)
+        self.session_log('pad').write_text('00:01:02.003 Runner[2:3] Notifying test runner ready\n')
+        self.until_started('another')
+        self.assertTrue(all(p.poll() is None for p in (first, second, third)))
+        self.finish(first, second, third)
+
+    def test_repeated_springboard_timeouts_stop_only_the_active_opted_in_case(self):
+        run = self.named('watch', TEST_POOL_WATCH_SPRINGBOARD='1')
+        self.until_started('watch')
+        _, address, *_ = self.granted(1)
+        log = self.session_log('watch')
+        stall = "01:02:03.000 Runner[1:2] com.apple.springboard failed to quiesce within 60s\n"
+        log.write_text("Test Case '-[XenonUITests.Suite testFirst]' started.\n" + stall +
+                       "Test Case '-[XenonUITests.Suite testFirst]' passed (63 seconds).\n"
+                       "Test Case '-[XenonUITests.Suite testSecond]' started.\n" + stall + stall)
+        self.until(lambda: any(row.get('springboardStalls') == 2 for row in json.loads(self.pool('timings'))),
+                   'two separate cases with one stall each')
+        self.assertIsNone(run.poll())
+        with log.open('a') as out:
+            out.write(stall.replace('01:02:', '01:03:'))
+        self.assertEqual(run.wait(CEILING), -signal.SIGINT)
+        self.until_ended(address)
+        receipt = json.loads((self.root / 'checkouts/watch/r.xcresult.springboard.json').read_text())
+        self.assertEqual(receipt, {'test': 'XenonUITests/Suite/testSecond', 'device': address})
+        self.assertEqual(json.loads(self.pool('timings'))[-1]['springboardStalls'], 3)
 
     def test_a_busy_pool_queues_the_test_and_cancelling_withdraws_the_request(self):
         (self.fake / 'simlock-busy').touch()
@@ -545,6 +579,12 @@ class SimlockRoute(Pool):
         _, address, model, runtime, _ = self.granted(2)
         self.assertEqual((model, runtime), ('iPhone', '27.1'))
         self.assertIn(f'platform=iOS Simulator,id={address}', self.destination('rerun'))
+
+    def test_recovery_cannot_fall_back_to_an_unleased_destination(self):
+        (self.fake / 'gates/unleased').touch()
+        run = self.named('unleased', f'id={PAD}', TEST_POOL_REQUIRE_SIMLOCK='1')
+        self.assertNotEqual(run.wait(CEILING), 0)
+        self.assertNotIn('unleased', self.started())
 
     def test_destinations_simlock_does_not_serve_run_as_written(self):
         (self.fake / 'gates/kept').touch()
