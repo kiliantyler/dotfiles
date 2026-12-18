@@ -43,7 +43,15 @@ def sync(home):
         "android.virtualDevices": False,
         "downloads.policy": "never",
         "ios.simulator.audio": False,
+        "warmPool.enabled": True,
+        "warmPool.learn": False,
+        "warmPool.reserveRunning.ios": 1,
         "warmPool.maxConcurrentBoots": 1,
+        # Custom slim service lists require a reboot. Full targets can serve XCTest as-is.
+        "warmPool.targets": [
+            {"platform": "ios", "model": model, "mode": "full", "count": 1}
+            for model in ("iPad Pro 11-inch (M5)", "iPhone 18 Pro")
+        ],
         "capacity.config.limits.maxRunning": SIMULATORS,
         "capacity.config.limits.ios.maxRunning": SIMULATORS,
         "capacity.config.ramBudget.iosBytesPerDevice": 10 * 1024**3,

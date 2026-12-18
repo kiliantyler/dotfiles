@@ -61,7 +61,8 @@ echo "$*" >> "$FAKE_DIR/simlock-calls"
 case "$1 $2" in
   "--local status") exec echo '{"load":{"disk":{"freeBytes":30000000000}},"leases":[],"capacity":{"global":{"reserved":0},"memoryPressure":{"step":"none"}},"queueDepth":0}' ;;
   "--local catalog") exec cat "$FAKE_DIR/catalog.json" ;;
-  "status --json") [ ! -f "$FAKE_DIR/idle" ] || exec echo '{"leases":[],"capacity":{"ios":{"running":0}},"queueDepth":0}'
+  "status --json") [ ! -f "$FAKE_DIR/status.json" ] || exec cat "$FAKE_DIR/status.json"
+                   [ ! -f "$FAKE_DIR/idle" ] || exec echo '{"leases":[],"capacity":{"ios":{"running":0}},"queueDepth":0}'
                    exec echo '{"leases":[{}],"capacity":{"ios":{"running":1,"maxRunning":2}},"queueDepth":0}' ;;
 esac
 while [ $# -gt 0 ]; do case $1 in --device) model=$2 ;; --os) os=$2 ;; --bind-pid) bound=$2 ;; esac; shift; done
@@ -459,6 +460,23 @@ class SimlockRoute(Pool):
         self.assertEqual(run.returncode, 65)
         self.until_ended(address)
 
+    def test_local_runner_timing_tracks_the_first_install_and_readiness_across_midnight(self):
+        run = self.named('timed')
+        self.until_started('timed')
+        folder = self.root / 'checkouts/timed/r.xcresult/Staging/1_Test/Diagnostics/Action/Runner'
+        folder.mkdir(parents=True)
+        (folder / 'Session-test.log').write_text(
+            "23:59:58.000 xcodebuild[1:2] id: Installing app at path: /private/Runner.app and options: {\n"
+            "00:00:03.500 xcodebuild[1:2] id: Installed app at path: /private/Runner.app and options: {\n"
+            "00:00:05.000 Runner[2:3] Notifying test runner ready\n"
+            "00:00:06.000 xcodebuild[1:2] id: Installing app at path: /private/App.app and options: {\n")
+        self.until(lambda: json.loads(self.pool('timings')), 'startup sample')
+        self.finish(run)
+        rows = json.loads(self.pool('timings'))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['installMs'], rows[0]['startupMs']), (5500, 7000))
+        self.assertNotIn('/private', str(rows))
+
     def test_killing_the_command_group_still_returns_the_lease(self):
         run = self.named('cancelled')
         self.until_started('cancelled')
@@ -637,6 +655,17 @@ eval "${command#*; }"
         self.assertFalse((self.fake / 'ssh').exists())
         self.finish(run)
 
+    def test_matching_warm_simulator_serves_the_local_job_without_a_service_reboot(self):
+        (self.fake / 'status.json').write_text(json.dumps({
+            'leases': [], 'queueDepth': 0, 'capacity': {'ios': {'running': 1, 'warm': 1}},
+            'devices': [{'mode': 'full', 'state': 'ready', 'spec': {
+                'model': 'iPhone', 'osVersion': '27.3', 'platform': 'ios', 'physical': False}}]}))
+        run = self.start('run', 'xcodebuild', *self.args)
+        self.until_started('run')
+        self.assertFalse((self.fake / 'ssh').exists())
+        self.assertIn('--mode full', (self.fake / 'simlock-calls').read_text())
+        self.finish(run)
+
     def test_busy_local_worker_sends_prebuilt_products_without_rebuilding(self):
         products = self.repo / 'Build/Products'
         products.mkdir(parents=True)
@@ -739,6 +768,14 @@ exit 65
 
 
 class SimulatorPriority(unittest.TestCase):
+    def test_prebuilt_tests_keep_utility_priority_and_normal_disk_io(self):
+        import runpy
+        command = runpy.run_path(str(SCRIPT))['xctest_command']
+        self.assertEqual(command('xcodebuild', ['test-without-building']),
+                         ['/usr/sbin/taskpolicy', '-c', 'utility', 'xcodebuild', 'test-without-building'])
+        self.assertNotIn('throttle', command('xcodebuild', ['test']))
+        self.assertIn('throttle', command('xcodebuild', ['-scheme', 'test', 'build-for-testing']))
+
     def test_only_the_granted_boot_is_lowered_and_automation_is_spared(self):
         import runpy
         from unittest.mock import patch

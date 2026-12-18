@@ -34,5 +34,12 @@ class SimlockSettingsTest(unittest.TestCase):
                     self.assertNotEqual(argv[-2], "capabilities.agent-device.command")
                     self.assertTrue(argv[1] == "--local" or not argv[-2].startswith("capacity."))
             settings = {call.args[0][-2]: call.args[0][-1] for call in run.call_args_list}
+            self.assertEqual(settings["warmPool.enabled"], "true")
+            self.assertEqual(settings["warmPool.learn"], "false")
+            targets = json.loads(settings["warmPool.targets"])
+            self.assertEqual({t["model"].split()[0] for t in targets}, {"iPad", "iPhone"})
+            self.assertTrue(all(t["mode"] == "full" and t["platform"] == "ios" for t in targets))
+            self.assertLessEqual(sum(t["count"] for t in targets) + int(settings["warmPool.reserveRunning.ios"]),
+                                 int(settings["sim"]))
             self.assertEqual(settings["capacity.config.limits.ios.maxRunning"], settings["sim"])
             self.assertEqual(int(settings["total"]), int(settings["sim"]) + int(settings["build"]))

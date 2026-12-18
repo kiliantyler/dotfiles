@@ -194,7 +194,7 @@ def simlock_up():
         return False
 
 
-def simlock_status():
+def simlock_status(target=None):
     """Simlock's leases and running simulators, when its daemon is up."""
     if not simlock_up():
         return None
@@ -204,7 +204,15 @@ def simlock_status():
     except (OSError, ValueError, subprocess.SubprocessError):
         return {'error': 'simlock status --json failed'}
     ios = data.get('capacity', {}).get('ios', {})
-    return {**({'reserved': ios['reserved']} if ios.get('reserved') else {}),
+    # A ready full simulator already has every requested service. Specifying
+    # slim exceptions would make Simlock reboot it before the grant.
+    ready = any(d.get('state') == 'ready' and d.get('mode') == 'full'
+                and spec.get('platform') == 'ios' and not spec.get('physical')
+                and (spec.get('model'), spec.get('osVersion')) == target
+                for d in data.get('devices', []) if (spec := d.get('spec')))
+    return {**({'warm': ios['warm']} if ios.get('warm') else {}),
+            **({'readyFull': True} if ready else {}),
+            **({'reserved': ios['reserved']} if ios.get('reserved') else {}),
             'leases': len(data.get('leases', [])), 'running': ios.get('running'),
             'maxRunning': ios.get('maxRunning'), 'queueDepth': data.get('queueDepth')}
 
@@ -273,9 +281,11 @@ class Lease:
     def __init__(self):
         self.cli = None
 
-    def request(self, model, runtime, label, pid, keep=()):
+    def request(self, model, runtime, label, pid, keep=(), full=False):
         os.makedirs(os.path.join(STATE_DIR, 'leases'), mode=0o700, exist_ok=True)
         mode = ['--mode', 'slim', '--except', ','.join(keep)] if keep else []
+        if full:
+            mode = ['--mode', 'full']
         grant, errors = (os.path.join(STATE_DIR, 'leases', f'{pid}.{n}') for n in ('grant', 'err'))
         started, reported = time.time(), 0
         while True:
@@ -369,14 +379,17 @@ def lower_simulator_priority(grant):
 def xctest_command(real, args):
     """Keep the original PID for --bind-pid. A prebuilt test has no compile jobs."""
     args = list(args)
-    if 'test-without-building' not in args:
+    need = classify_xcodebuild(args)
+    runs_tests = need and 'sim' in need['classes'] and not need['hold']
+    if not runs_tests or 'build' in need['classes']:
         if '-jobs' not in args:
             args.extend(['-jobs', '2'])
         elif args.index('-jobs') + 1 < len(args):
             i = args.index('-jobs') + 1
             if args[i].isdigit() and int(args[i]) > 2:
                 args[i] = '2'
-    return ['/usr/sbin/taskpolicy', '-c', 'utility', '-d', 'throttle', real, *args]
+    disk = [] if runs_tests else ['-d', 'throttle']
+    return ['/usr/sbin/taskpolicy', '-c', 'utility', *disk, real, *args]
 
 
 def use_grant(args, grant):
@@ -932,7 +945,7 @@ def enrolled_project():
         return
 
 
-def overflow(args, target, busy, job_id, repo, runner=False):
+def overflow(args, target, busy, job_id, repo, runner=False, status=None):
     """Only consider trusted clones configured on this Mac. Never replay a dispatched test."""
     import shlex
     mode = os.getenv('TEST_POOL_HOST', 'auto')
@@ -946,8 +959,9 @@ def overflow(args, target, busy, job_id, repo, runner=False):
         return
     try:
         if mode != 'remote' and not busy and pressure_level() == 1:
-            status = simlock_status() or {}
-            if not (status.get('running') or status.get('queueDepth') or status.get('leases') or status.get('reserved')):
+            status = status or simlock_status() or {}
+            if not ((status.get('running') or 0) > status.get('warm', 0)
+                    or status.get('queueDepth') or status.get('leases') or status.get('reserved')):
                 return
         plan = remote_inputs(args, repo, runner)
         if not plan or not plan[2]:
@@ -1110,12 +1124,14 @@ def wrap(tool, args):
             # running job here never waits on Simlock, so the two queues cannot wait on each other in a cycle.
             job_id, busy = register_lease(config, queued, need['label'], need['classes'], target)
             project = enrolled_project() or {}
+            status = (simlock_status(target) or {}) if project.get('keep') else {}
             if not need['destinations'][0].get('id'):
                 if project and (tool == 'xcodebuild' or args[:1] == ['xcodebuild']):
-                    overflow(args if tool == 'xcodebuild' else args[1:], target, busy, job_id, project)
+                    overflow(args if tool == 'xcodebuild' else args[1:], target, busy, job_id, project, status=status)
                 if os.getenv('TEST_POOL_HOST') == 'remote':
                     sys.exit('test-pool: remote execution required but unavailable')
-            grant = lease.request(*target, f'test-pool #{job_id} {need["label"]}', pid, project.get('keep'))
+            grant = lease.request(*target, f'test-pool #{job_id} {need["label"]}', pid, project.get('keep'),
+                                  full=status.get('readyFull', False))
             address = grant['device']['address'].upper()
             args = use_grant(args, grant)
             with Locked() as state:
@@ -1171,6 +1187,18 @@ def wrap(tool, args):
         sys.exit(128 + sig)
     if reported:
         say(f'#{job_id} started after {int(time.time() - queued)}s')
+    if grant and '-resultBundlePath' in args:
+        bundle = args[args.index('-resultBundlePath') + 1:][:1]
+        if bundle and not os.path.exists(bundle[0]):
+            # exec must keep the lease-bound PID. The observer has no pipes
+            # to the caller and exits when this PID exits, even on cancellation.
+            try:
+                subprocess.Popen([sys.executable, '-IS', os.path.realpath(__file__), '_observe',
+                                  str(pid), str(job_id), str(round((now - queued) * 1000)), bundle[0]],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                say('startup timing unavailable')
     exec_real(tool, args, job_id, grant and grant.get('environment'),
               xctest=bool(grant) or need['label'].endswith('xcodebuild build-for-testing'))
 
@@ -1277,6 +1305,41 @@ def doctor():
     return 0 if ok else 1
 
 
+def observe_startup(parent, job, wait_ms, bundle):
+    """Read the first test session while Xcode stages it, before it is packed into the bundle."""
+    import re
+    staging = Path(bundle) / 'Staging'
+    pattern = re.compile(rb'^(\d\d):(\d\d):(\d\d)\.(\d{3}) \S+ (?:\S+: )?'
+                         rb'(Installing app at path:|Installed app at path:|Notifying test runner ready)', re.M)
+    session = None
+    while os.getppid() == parent:
+        if session is None:
+            session = next(staging.glob('*/Diagnostics/*/*/Session-*.log'), None)
+        if session:
+            try:
+                with session.open('rb') as log:
+                    data = log.read(512 * 1024)
+            except OSError:
+                return
+            if b'Notifying test runner ready' in data:
+                times = {}
+                for h, m, s, ms, event in pattern.findall(data):
+                    times.setdefault(event, ((int(h)*60 + int(m))*60 + int(s))*1000 + int(ms))
+                start = times.get(b'Installing app at path:')
+                installed = times.get(b'Installed app at path:')
+                ready = times.get(b'Notifying test runner ready')
+                if None not in (start, installed, ready):
+                    row = dict(job=job, waitMs=wait_ms, installMs=(installed-start) % 86400000,
+                               startupMs=(ready-start) % 86400000)
+                    if row['installMs'] <= row['startupMs']:
+                        with Locked() as state:
+                            state['timings'] = [*state.get('timings', [])[-99:], row]
+                return
+            if len(data) == 512 * 1024:
+                return
+        time.sleep(0.5)
+
+
 def main():
     tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
     if tool in ('xcodebuild', 'xcrun', 'swift'):
@@ -1284,14 +1347,19 @@ def main():
     if args[:1] == ['project-runner']:
         project_runner(args[1], args[2:])
     command = args[0] if args else 'status'
-    if command in ('status', 'queue'):
+    if command == '_observe':
+        observe_startup(int(args[1]), int(args[2]), int(args[3]), args[4])
+    elif command == 'timings':
+        with Locked() as state:
+            print(json.dumps(state.get('timings', []), indent=2))
+    elif command in ('status', 'queue'):
         show(command == 'queue', '--json' in args)
     elif command == 'config':
         configure(args[1:])
     elif command == 'doctor':
         sys.exit(doctor())
     else:
-        sys.exit('usage: test-pool [status|queue] [--json] | config [KEY VALUE] | doctor')
+        sys.exit('usage: test-pool [status|queue] [--json] | timings | config [KEY VALUE] | doctor')
 
 
 if __name__ == '__main__':
