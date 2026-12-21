@@ -18,3 +18,7 @@ Host unifi-dm
   IdentitiesOnly yes
   IdentityFile ~/.ssh/unifi.pub
   IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+
+# Unraid server, reached over Tailscale MagicDNS.
+Host mnemosyne
+  User root

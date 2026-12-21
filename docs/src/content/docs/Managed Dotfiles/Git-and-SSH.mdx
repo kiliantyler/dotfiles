@@ -46,6 +46,9 @@ Host unifi-dm
   IdentitiesOnly yes
   IdentityFile ~/.ssh/unifi.pub
   IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+
+Host mnemosyne
+  User root
 ```
 
 Apple's launchd `ssh-agent` is `SSH_AUTH_SOCK` by default on macOS. `UseKeychain` stores passphrases after the first use. The router is the only host that still goes through the 1Password agent, because its private key was never exported; the scope means 1Password prompts only for that host.
