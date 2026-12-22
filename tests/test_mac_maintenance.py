@@ -250,9 +250,11 @@ class MacMaintenanceTests(unittest.TestCase):
                     patch.object(maint, 'run_cmd', side_effect=run) as command:
                 self.assertEqual(maint.clean_temp_and_caches(
                     Path(tmp), self.now, '', '', include_system_tmp=False), [])
-                self.assertIn(['npm', 'cache', 'clean', '--force'], [c.args[0] for c in command.call_args_list])
-                self.assertEqual(command.call_args.args[0], ['uv', 'cache', 'clean'])
-                self.assertEqual(sum('timed out' in c.args[0] for c in maint.log.call_args_list), 2)
+                cmds = [c.args[0] for c in command.call_args_list]
+                self.assertIn(['npm', 'cache', 'clean', '--force'], cmds)
+                self.assertIn(['uv', 'cache', 'clean'], cmds)
+                self.assertEqual(cmds[-1], ['mise', 'prune', '--yes'])
+                self.assertGreaterEqual(sum('timed out' in c.args[0] for c in maint.log.call_args_list), 3)
 
     def test_dry_run_never_mutates_stale_scratch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -379,6 +381,27 @@ class MacMaintenanceTests(unittest.TestCase):
             ts = maint._verified_remote_backup_timestamp(Path('/Users/test'))
         self.assertEqual(ts, '2026-12-22-040000')
         self.assertIn(['/usr/bin/tmutil', 'latestbackup'], calls)
+
+    def test_antigravity_brain_scratch_cleanup_keeps_artifacts_and_recent_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            brain = home / '.t3/userdata/providers/antigravity/prof/antigravity-acp/brain'
+            old_conv = brain / 'old-conv'
+            new_conv = brain / 'new-conv'
+            (old_conv / 'scratch').mkdir(parents=True)
+            (old_conv / 'notes.md').write_text('keep\n')
+            (new_conv / 'scratch').mkdir(parents=True)
+            old_t = self.now - 10 * 86400
+            os.utime(old_conv / 'scratch', (old_t, old_t))
+            os.utime(new_conv / 'scratch', (self.now - 3600, self.now - 3600))
+            with patch.object(maint.shutil, 'which', return_value=None):
+                removed = maint.clean_temp_and_caches(
+                    home, self.now, other_ps='', open_files='', dry_run=False, include_system_tmp=False,
+                )
+            self.assertEqual(removed, [str(old_conv / 'scratch')])
+            self.assertFalse((old_conv / 'scratch').exists())
+            self.assertTrue((old_conv / 'notes.md').exists())
+            self.assertTrue((new_conv / 'scratch').exists())
 
 
 if __name__ == '__main__':

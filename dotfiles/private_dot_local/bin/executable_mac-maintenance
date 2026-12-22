@@ -24,6 +24,7 @@ SIM_ERASE_MIN_BYTES = 2 * 1024**3
 TMP_MAX_AGE_SECONDS = 86400
 DERIVED_DATA_MAX_AGE_SECONDS = 7 * 86400
 SCRATCH_MAX_AGE_SECONDS = 14 * 86400
+ANTIGRAVITY_SCRATCH_MAX_AGE_SECONDS = 7 * 86400
 WORKTREE_MAX_AGE_SECONDS = 7 * 86400
 SETTLED_WORKTREE_MAX_AGE_SECONDS = 86400
 SNAPSHOT_TRIGGER_FREE_BYTES = 150 * 1024**3
@@ -380,9 +381,25 @@ def clean_temp_and_caches(home, now, other_ps, open_files, dry_run=False, includ
             if _remove_stale_dir(child, now, SCRATCH_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
                 removed.append(str(child))
 
-    # Package manager caches (skip on dry-run)
+    # Old Antigravity brain/*/scratch directories (keep conversations and artifacts outside scratch/)
+    ag_root = home / '.t3/userdata/providers/antigravity'
+    if ag_root.is_dir():
+        for scratch in ag_root.glob('*/antigravity-acp/brain/*/scratch'):
+            if _remove_stale_dir(scratch, now, ANTIGRAVITY_SCRATCH_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
+                removed.append(str(scratch))
+
+    # Package manager and tool caches (skip on dry-run)
     if not dry_run:
-        for cmd in (['pnpm', 'store', 'prune'], ['npm', 'cache', 'clean', '--force'], ['uv', 'cache', 'clean']):
+        pkg_cmds = [['pnpm', 'store', 'prune']]
+        wt_pnpm_store = Path('/Volumes/Worktrees/.pnpm-store')
+        if wt_pnpm_store.is_dir():
+            pkg_cmds.append(['pnpm', '--store-dir', str(wt_pnpm_store), 'store', 'prune'])
+        pkg_cmds.extend([
+            ['npm', 'cache', 'clean', '--force'],
+            ['uv', 'cache', 'clean'],
+            ['mise', 'prune', '--yes'],
+        ])
+        for cmd in pkg_cmds:
             if not shutil.which(cmd[0]):
                 continue
             try:
