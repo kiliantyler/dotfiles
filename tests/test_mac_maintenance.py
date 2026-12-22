@@ -268,6 +268,118 @@ class MacMaintenanceTests(unittest.TestCase):
             self.assertIn(str(stale), removed)
             self.assertTrue(stale.exists())
 
+    def test_cowtail_alert_targets_actions_api_items(self):
+        urls = []
+
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"ok":true}'
+
+        def fake_urlopen(req, timeout=10):
+            urls.append(req.full_url)
+            return FakeResp()
+
+        with patch.object(maint.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            self.assertTrue(maint.send_alert({'COWTAIL_URL': 'https://cowtail.example', 'COWTAIL_TOKEN': 'tok'}, 'low-disk', 't', 'b'))
+            self.assertTrue(maint.send_alert({'COWTAIL_URL': 'https://cowtail.example/actions', 'COWTAIL_TOKEN': 'tok'}, 'low-disk', 't', 'b'))
+        self.assertEqual(urls, [
+            'https://cowtail.example/actions/api/items',
+            'https://cowtail.example/actions/api/items',
+        ])
+
+    def test_docker_cleanup_prunes_only_when_idle_and_zero_containers(self):
+        calls = []
+
+        def fake_run(cmd, timeout=60, check=False):
+            calls.append(cmd)
+            if cmd == ['docker', 'ps', '-aq']:
+                return subprocess.CompletedProcess(cmd, 0, stdout=container_out, stderr='')
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+        with patch.object(maint.shutil, 'which', return_value='/usr/local/bin/docker'), \
+                patch.object(maint, 'run_cmd', side_effect=fake_run):
+            container_out = 'abc123\n'
+            self.assertFalse(maint.clean_docker(other_ps='', dry_run=False))
+            container_out = ''
+            self.assertFalse(maint.clean_docker(other_ps='docker build .', dry_run=False))
+            self.assertTrue(maint.clean_docker(other_ps='', dry_run=False))
+        self.assertIn(['docker', 'builder', 'prune', '--all', '--force'], calls)
+        self.assertIn(['docker', 'image', 'prune', '--all', '--force'], calls)
+
+    def test_agent_tmp_patterns_vitest_and_patch_guard(self):
+        for name in ('xen104-0a6c', 'x418-44e56', 'xen381-dev-1797709043', 'XEN-403-devapps.Y84wi3', 'tal3288.hlXuZB3e', 'cow7-phone'):
+            self.assertIsNotNone(maint.PRIVATE_TMP_AGENT_RE.match(name), name)
+        self.assertIsNone(maint.PRIVATE_TMP_AGENT_RE.match('com.apple.launchd.abc'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with_patch = root / 'xen364-ca646758'
+            with_patch.mkdir()
+            (with_patch / 'fix.patch').write_text('diff\n')
+            self.assertTrue(maint._dir_has_preserved_patch_or_dirty_git(with_patch))
+
+            vitest = root / 'vrquJO0Z44mlRpwE3vfiC'
+            (vitest / 'client').mkdir(parents=True)
+            self.assertTrue(maint._is_vitest_cache_dir(vitest))
+            (vitest / 'extra').mkdir()
+            self.assertFalse(maint._is_vitest_cache_dir(vitest))
+
+    def test_settled_worktree_uses_24h_cutoff_and_active_t3_run_is_protected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = root / 'origin.git'
+            owner = root / 'repo'
+            wt_root = root / 'home/.t3/worktrees/proj'
+            wt_root.mkdir(parents=True)
+            env = {**os.environ, 'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 't@example.test',
+                   'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 't@example.test'}
+            subprocess.run(['git', 'init', '--bare', str(origin)], check=True, capture_output=True)
+            subprocess.run(['git', 'clone', str(origin), str(owner)], check=True, capture_output=True)
+            (owner / 'README.md').write_text('hi\n')
+            subprocess.run(['git', '-C', str(owner), 'add', '.'], check=True, capture_output=True, env=env)
+            subprocess.run(['git', '-C', str(owner), 'commit', '-m', 'init'], check=True, capture_output=True, env=env)
+            subprocess.run(['git', '-C', str(owner), 'push', '-u', 'origin', 'HEAD'], check=True, capture_output=True, env=env)
+
+            wt_settled = wt_root / 'settled-2d'
+            wt_unsettled = wt_root / 'unsettled-2d'
+            wt_active = wt_root / 'active-10d'
+            for name, path in [('b-s', wt_settled), ('b-u', wt_unsettled), ('b-a', wt_active)]:
+                subprocess.run(['git', '-C', str(owner), 'worktree', 'add', '-b', name, str(path)],
+                               check=True, capture_output=True, env=env)
+            two_days = self.now - 2 * 86400
+            ten_days = self.now - 10 * 86400
+            os.utime(wt_settled, (two_days, two_days))
+            os.utime(wt_unsettled, (two_days, two_days))
+            os.utime(wt_active, (ten_days, ten_days))
+
+            with patch.object(maint, 't3_worktree_states', return_value=(
+                {os.path.realpath(wt_active)},
+                {os.path.realpath(wt_settled)},
+            )):
+                removed = maint.clean_idle_worktrees(
+                    root / 'home', self.now, other_ps='', open_files='', dry_run=False,
+                    roots=[root / 'home/.t3/worktrees'],
+                )
+            self.assertEqual(removed, [str(wt_settled)])
+            self.assertFalse(wt_settled.exists())
+            self.assertTrue(wt_unsettled.exists())
+            self.assertTrue(wt_active.exists())
+
+    def test_remote_backup_verification_mounts_via_latestbackup_when_needed(self):
+        calls = []
+
+        def fake_run(cmd, timeout=60, check=False):
+            calls.append(cmd)
+            if cmd == ['/usr/bin/tmutil', 'status']:
+                return subprocess.CompletedProcess(cmd, 0, stdout='Running = 0;\n', stderr='')
+            return subprocess.CompletedProcess(cmd, 0, stdout='/Volumes/.timemachine/...', stderr='')
+
+        with patch.object(maint, 'run_cmd', side_effect=fake_run), \
+                patch.object(maint, '_scan_mounted_remote_backup_timestamp', side_effect=[None, '2026-12-22-040000']):
+            ts = maint._verified_remote_backup_timestamp(Path('/Users/test'))
+        self.assertEqual(ts, '2026-12-22-040000')
+        self.assertIn(['/usr/bin/tmutil', 'latestbackup'], calls)
+
 
 if __name__ == '__main__':
     unittest.main()

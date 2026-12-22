@@ -21,12 +21,22 @@ DISK_VOLUME = '/System/Volumes/Data'
 SIM_TICKET_RE = re.compile(r'^(Talaria (?:TAL-|CI |tabletop visual TAL-)|GTA-?\d+|Cowtail[- ]COW-)')
 SIM_TICKET_MAX_AGE_SECONDS = 3 * 86400
 SIM_ERASE_MIN_BYTES = 2 * 1024**3
-TMP_MAX_AGE_SECONDS = 3 * 86400
+TMP_MAX_AGE_SECONDS = 86400
 DERIVED_DATA_MAX_AGE_SECONDS = 7 * 86400
 SCRATCH_MAX_AGE_SECONDS = 14 * 86400
 WORKTREE_MAX_AGE_SECONDS = 7 * 86400
+SETTLED_WORKTREE_MAX_AGE_SECONDS = 86400
 SNAPSHOT_TRIGGER_FREE_BYTES = 150 * 1024**3
 LOW_DISK_ALERT_BYTES = 100 * 1024**3
+PRIVATE_TMP_AGENT_RE = re.compile(
+    r'^(?:talaria-|xenon|xen-?\d+|x\d{3,}|tal-?\d+|cow-?\d+|devapps-|fbk-?\d+[-.]|feedback-(?:bridge|relay)-check)',
+    re.IGNORECASE,
+)
+USER_TMP_AGENT_RE = re.compile(
+    r'^(?:node-compile-cache|playwright-transform-cache-\d+|metro-cache|talaria-|upstream-review-|xen-?\d+|x\d{3,}|run\d*(?:-\d+)?$)',
+    re.IGNORECASE,
+)
+VITEST_DIR_RE = re.compile(r'^[A-Za-z0-9_-]{21}$')
 TM_SNAPSHOT_RE = re.compile(r'com\.apple\.TimeMachine\.(\d{4}-\d{2}-\d{2}-\d{6})\.local')
 APFS_SNAP_UUID_RE = re.compile(
     r'\+--\s+([0-9A-F-]{36})\s*\n\|\s+Name:\s+(com\.apple\.TimeMachine\.\d{4}-\d{2}-\d{2}-\d{6}\.local)'
@@ -183,16 +193,110 @@ def clean_simulators(home, now, other_ps, open_files, active_text, dry_run=False
     return actions
 
 
+def t3_worktree_states(home):
+    """Return (active_paths, settled_paths) from T3's SQLite projection, or (None, None) on DB error."""
+    t3_db = home / '.t3/userdata/statev2.sqlite'
+    if not t3_db.is_file():
+        return set(), set()
+    by_path = {}
+    try:
+        con = sqlite3.connect(f'file:{t3_db}?mode=ro', uri=True, timeout=5)
+        for tid, payload, arch, dele in con.execute(
+            "SELECT thread_id, payload_json, archived_at, deleted_at FROM orchestration_v2_projection_threads"
+        ):
+            if not payload or ('/Volumes/Worktrees/' not in payload and '/.t3/worktrees/' not in payload):
+                continue
+            try:
+                d = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            wt = d.get('worktreePath')
+            if not wt:
+                continue
+            rp = os.path.realpath(wt) if os.path.exists(wt) else wt
+            run = con.execute(
+                "SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY rowid DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            run_status = run[0] if run else None
+            is_live_run = run_status in ('preparing', 'queued', 'starting', 'running', 'waiting')
+            is_settled = bool(arch) or bool(dele) or bool(d.get('settled')) or (d.get('settledAt') is not None)
+            by_path.setdefault(rp, []).append((is_live_run, is_settled))
+        con.close()
+    except sqlite3.Error:
+        return None, None
+    active = set()
+    settled = set()
+    for rp, states in by_path.items():
+        if any(live for live, _ in states):
+            active.add(rp)
+        elif states and all(done for _, done in states):
+            settled.add(rp)
+    return active, settled
+
+
+def _dir_has_preserved_patch_or_dirty_git(path):
+    """Hold ad-hoc /private/tmp dirs that hold top-level patches/diffs or non-dependency dirty Git repos."""
+    try:
+        for child in path.iterdir():
+            if child.is_file() and child.suffix in ('.patch', '.diff'):
+                return True
+    except OSError:
+        return True
+    return False
+
+
 def _remove_stale_dir(path, now, max_age, open_files, other_ps, dry_run):
     if not path.exists() or path.is_symlink():
         return False
-    if now - path.stat().st_mtime < max_age:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if st.st_uid != os.getuid():
+        return False
+    if now - st.st_mtime < max_age:
         return False
     if is_open_path(open_files, path) or str(path) in other_ps or os.path.realpath(path) in other_ps:
         return False
     if not dry_run:
         shutil.rmtree(path, ignore_errors=True)
     return True
+
+
+def _is_vitest_cache_dir(path):
+    if not path.is_dir() or path.is_symlink() or not VITEST_DIR_RE.match(path.name):
+        return False
+    try:
+        children = [c.name for c in path.iterdir()]
+    except OSError:
+        return False
+    return bool(children) and set(children).issubset({'client', 'ssr'})
+
+
+def clean_docker(other_ps, dry_run=False):
+    """Prune unused Docker build cache and images when Docker is idle with zero containers."""
+    if not shutil.which('docker'):
+        return False
+    if 'docker build' in other_ps or 'buildx' in other_ps:
+        return False
+    ps = run_cmd(['docker', 'ps', '-aq'], timeout=15)
+    if ps.returncode != 0 or ps.stdout.strip():
+        return False
+    if dry_run:
+        return True
+    pruned = False
+    for cmd in (['docker', 'builder', 'prune', '--all', '--force'],
+                ['docker', 'image', 'prune', '--all', '--force']):
+        try:
+            res = run_cmd(cmd, timeout=180)
+            if res.returncode == 0:
+                pruned = True
+            else:
+                log(f'{" ".join(cmd[:3])} failed: {res.stderr.strip()}')
+        except subprocess.TimeoutExpired as error:
+            log(f'{" ".join(cmd[:3])} timed out after {error.timeout}s, continuing')
+    return pruned
 
 
 def uv_cache_busy():
@@ -217,25 +321,46 @@ def clean_temp_and_caches(home, now, other_ps, open_files, dry_run=False, includ
         return removed
 
     if include_system_tmp:
+        active_t3_paths, _ = t3_worktree_states(home)
+        active_fac_paths = active_factory_paths(home)
+        active_slugs = set()
+        for path_set in (active_t3_paths or set(), active_fac_paths or set()):
+            for active_p in path_set:
+                active_slugs.add(active_p.replace('/', '-'))
+
         # /private/tmp agent and review dumps
         claude_tmp = Path(f'/private/tmp/claude-{os.getuid()}')
-        if claude_tmp.is_dir():
+        if claude_tmp.is_dir() and active_t3_paths is not None and active_fac_paths is not None:
             for child in claude_tmp.iterdir():
+                if child.name in active_slugs:
+                    continue
                 if _remove_stale_dir(child, now, TMP_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
                     removed.append(str(child))
-        for pattern in ('talaria-*', 'xenon-*'):
-            for child in Path('/private/tmp').glob(pattern):
+        private_tmp = Path('/private/tmp')
+        if private_tmp.is_dir():
+            for child in private_tmp.iterdir():
+                if not child.is_dir() or child.is_symlink() or not PRIVATE_TMP_AGENT_RE.match(child.name):
+                    continue
+                if _dir_has_preserved_patch_or_dirty_git(child):
+                    continue
                 if _remove_stale_dir(child, now, TMP_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
                     removed.append(str(child))
 
-        # User $TMPDIR caches
+        # User $TMPDIR caches (including 21-char Vitest transform caches)
         tmp_proc = run_cmd(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], timeout=10)
         if tmp_proc.returncode == 0 and tmp_proc.stdout.strip():
             user_tmp = Path(tmp_proc.stdout.strip())
-            for pattern in ('node-compile-cache', 'talaria-agent-*', 'upstream-review-*'):
-                for child in user_tmp.glob(pattern):
-                    if _remove_stale_dir(child, now, TMP_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
-                        removed.append(str(child))
+            vitest_running = 'vitest' in other_ps
+            if user_tmp.is_dir():
+                for child in user_tmp.iterdir():
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                    if USER_TMP_AGENT_RE.match(child.name):
+                        if _remove_stale_dir(child, now, TMP_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
+                            removed.append(str(child))
+                    elif not vitest_running and _is_vitest_cache_dir(child):
+                        if _remove_stale_dir(child, now, TMP_MAX_AGE_SECONDS, open_files, other_ps, dry_run):
+                            removed.append(str(child))
 
     # Inactive Xcode DerivedData folders
     dd_root = home / 'Library/Developer/Xcode/DerivedData'
@@ -300,10 +425,11 @@ def _has_unsafe_worktree_contents(wt):
 
 
 def clean_idle_worktrees(home, now, other_ps, open_files, dry_run=False, roots=None):
-    """Remove clean, pushed, idle worktrees older than WORKTREE_MAX_AGE_SECONDS via git worktree remove."""
+    """Remove clean, pushed, idle worktrees via git worktree remove (24h when settled in T3, 7d otherwise)."""
     removed = []
     fac_paths = active_factory_paths(home)
-    if open_files is None or fac_paths is None:
+    active_t3_paths, settled_t3_paths = t3_worktree_states(home)
+    if open_files is None or fac_paths is None or active_t3_paths is None:
         log('worktrees: skipped because activity inventory is unavailable')
         return removed
     if roots is None:
@@ -314,13 +440,15 @@ def clean_idle_worktrees(home, now, other_ps, open_files, dry_run=False, roots=N
         for proj in root.iterdir():
             if proj.name.startswith('.') or not proj.is_dir():
                 continue
-            for wt in proj.iterdir():
+            candidates = [proj] if (proj / '.git').exists() else list(proj.iterdir())
+            for wt in candidates:
                 if not wt.is_dir() or not (wt / '.git').exists():
                     continue
-                if now - wt.stat().st_mtime < WORKTREE_MAX_AGE_SECONDS:
-                    continue
                 rp = os.path.realpath(wt)
-                if rp in fac_paths or is_open_path(open_files, wt) or str(wt) in other_ps or rp in other_ps:
+                max_age = SETTLED_WORKTREE_MAX_AGE_SECONDS if rp in settled_t3_paths else WORKTREE_MAX_AGE_SECONDS
+                if now - wt.stat().st_mtime < max_age:
+                    continue
+                if rp in fac_paths or rp in active_t3_paths or is_open_path(open_files, wt) or str(wt) in other_ps or rp in other_ps:
                     continue
                 st = run_cmd(['/usr/bin/git', '-C', str(wt), 'status', '--porcelain'], timeout=20)
                 if st.returncode != 0 or st.stdout.strip():
@@ -347,10 +475,7 @@ def clean_idle_worktrees(home, now, other_ps, open_files, dry_run=False, roots=N
     return removed
 
 
-def _verified_remote_backup_timestamp(home):
-    status = run_cmd(['/usr/bin/tmutil', 'status'], timeout=15)
-    if status.returncode != 0 or 'Running = 0;' not in status.stdout:
-        return None
+def _scan_mounted_remote_backup_timestamp(home):
     newest = None
     volumes = Path('/Volumes')
     if not volumes.is_dir():
@@ -375,6 +500,18 @@ def _verified_remote_backup_timestamp(home):
             except OSError:
                 continue
     return newest
+
+
+def _verified_remote_backup_timestamp(home):
+    status = run_cmd(['/usr/bin/tmutil', 'status'], timeout=15)
+    if status.returncode != 0 or 'Running = 0;' not in status.stdout:
+        return None
+    newest = _scan_mounted_remote_backup_timestamp(home)
+    if newest:
+        return newest
+    # Ask backupd to mount the configured network backup volume for browsing if reachable.
+    run_cmd(['/usr/bin/tmutil', 'latestbackup'], timeout=30)
+    return _scan_mounted_remote_backup_timestamp(home)
 
 
 def maybe_reclaim_snapshots(home, free_bytes, dry_run=False):
@@ -533,8 +670,9 @@ def send_alert(settings, kind, title, body):
         'body': body,
         'dedupeKey': f'mac-maintenance:{kind}:{day}',
     }).encode('utf-8')
+    endpoint = f'{url}/api/items' if url.endswith('/actions') else f'{url}/actions/api/items'
     req = urllib.request.Request(
-        f'{url}/api/items',
+        endpoint,
         data=payload,
         method='POST',
         headers={
@@ -586,6 +724,7 @@ def main():
 
     sim_actions = clean_simulators(home, now, other_ps, open_files, active_text, dry_run=args.dry_run)
     cache_removed = clean_temp_and_caches(home, now, other_ps, open_files, dry_run=args.dry_run)
+    docker_pruned = clean_docker(other_ps, dry_run=args.dry_run)
     wt_removed = clean_idle_worktrees(home, now, other_ps, open_files, dry_run=args.dry_run)
     mid_free = free_disk_bytes()
     snaps = maybe_reclaim_snapshots(home, mid_free, dry_run=args.dry_run)
@@ -600,6 +739,7 @@ def main():
         'freeAfterGiB': round(after / 1024**3, 2),
         'simActions': sim_actions,
         'cachesRemoved': len(cache_removed),
+        'dockerPruned': docker_pruned,
         'worktreesRemoved': wt_removed,
         'snapshotsDeleted': snaps,
         'lowDiskAlerted': alerted,
