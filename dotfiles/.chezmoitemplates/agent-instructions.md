@@ -1,5 +1,5 @@
 {{- /* Global agent instructions, rendered per agent by dot_claude/CLAUDE.md, dot_codex/AGENTS.md and dot_gemini/GEMINI.md (Antigravity). */ -}}
-{{- /* What each agent has: change it here when an agent gains or loses a tool. mcp = the kanvil, github-scheduler and t3-factory servers. */ -}}
+{{- /* What each agent has: change it here when an agent gains or loses a tool. mcp = the kanvil, pipeline and t3-factory servers. */ -}}
 {{- $mcp := dict "claude" true "codex" true "antigravity" true -}}
 {{- if not (hasKey $mcp .agent) }}{{ fail (printf "agent-instructions.md: unknown agent %q" .agent) }}{{ end -}}
 {{- $mcp = index $mcp .agent -}}
@@ -63,7 +63,7 @@ When a test run fails, rerun only the failing tests, selected by name (`-only-te
 
 # Commits: commit-messages before every commit
 
-Before every `git commit` (amend and reword included) and before creating or retitling a pull request, apply the `commit-messages` skill (`/Users/kilian/git/kiliantyler/skills/skills/commit-messages/SKILL.md`). A subject's type decides the next version: GitHub Scheduler suggests a major, minor or patch release from the subjects since the last one.
+Before every `git commit` (amend and reword included) and before creating or retitling a pull request, apply the `commit-messages` skill (`/Users/kilian/git/kiliantyler/skills/skills/commit-messages/SKILL.md`). A subject's type decides the next version: Pipeline suggests a major, minor or patch release from the subjects since the last one.
 
 # Local validation
 
@@ -81,7 +81,7 @@ Run each project's normal test command. For local XCTest, let its runner or the 
 
 # Releases: tag last
 
-A version tag marks a release that shipped. A release starts by dispatching the repository's release workflow on its default branch with the version and the commit (`tag`, `sha`). The commit is any commit on the default branch after the last release, and the release stays on it whatever is merged afterwards. The workflow verifies, publishes, then creates the `vX.Y.Z` tag as its last step. {{ if $mcp }}Start one through the `github-scheduler` skill, and only when I asked for that release.{{ else }}Cutting one needs the GitHub Scheduler MCP server, which this agent lacks: when I ask for a release, tell me to cut it from Claude Code or Codex.{{ end }} When a release fails, fix the cause and release the same version again.
+A version tag marks a release that shipped. A release starts by dispatching the repository's release workflow on its default branch with the version and the commit (`tag`, `sha`). The commit is any commit on the default branch after the last release, and the release stays on it whatever is merged afterwards. The workflow verifies, publishes, then creates the `vX.Y.Z` tag as its last step. {{ if $mcp }}Start one through the `pipeline` skill, and only when I asked for that release.{{ else }}Cutting one needs the Pipeline MCP server, which this agent lacks: when I ask for a release, tell me to cut it from Claude Code or Codex.{{ end }} When a release fails, fix the cause and release the same version again.
 
 A release accepts a check that already passed on its commit and runs it otherwise. It never waits on another workflow's run, and it adds no token, deploy key or App of its own. Pull request CI is not slowed down for a release's sake.
 
