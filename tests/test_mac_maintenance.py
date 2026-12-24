@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -171,7 +172,9 @@ class MacMaintenanceTests(unittest.TestCase):
             wt_dirty = wt_root / 'dirty-pushed'
             wt_env = wt_root / 'has-env'
             wt_local = wt_root / 'unpushed-local'
-            for name, path in [('b-clean', wt_clean), ('b-dirty', wt_dirty), ('b-env', wt_env), ('b-local', wt_local)]:
+            wt_forge = wt_root / 'active-forge-job'
+            for name, path in [('b-clean', wt_clean), ('b-dirty', wt_dirty), ('b-env', wt_env), ('b-local', wt_local),
+                               ('b-forge', wt_forge)]:
                 subprocess.run(['git', '-C', str(owner), 'worktree', 'add', '-b', name, str(path)],
                                check=True, capture_output=True, env=env)
             (wt_dirty / 'untracked.txt').write_text('keep\n')
@@ -181,8 +184,21 @@ class MacMaintenanceTests(unittest.TestCase):
             subprocess.run(['git', '-C', str(wt_local), 'commit', '-m', 'local'], check=True, capture_output=True, env=env)
 
             old = self.now - 10 * 86400
-            for path in (wt_clean, wt_dirty, wt_env, wt_local):
+            for path in (wt_clean, wt_dirty, wt_env, wt_local, wt_forge):
                 os.utime(path, (old, old))
+
+            forge_db = root / 'home' / maint.FORGE_DB
+            forge_db.parent.mkdir(parents=True)
+            con = sqlite3.connect(forge_db)
+            con.execute('CREATE TABLE jobs (id TEXT, state TEXT, data TEXT)')
+            con.executemany('INSERT INTO jobs VALUES (?, ?, ?)', [
+                ('unlaunched', 'queued', json.dumps({})),
+                ('null-thread', 'queued', json.dumps({'thread': None})),
+                ('active', 'running', json.dumps({'thread': {'worktreePath': str(wt_forge)}})),
+                ('finished', 'complete', json.dumps({'thread': {'worktreePath': str(wt_clean)}})),
+            ])
+            con.commit()
+            con.close()
 
             removed = maint.clean_idle_worktrees(
                 root / 'home', self.now, other_ps='', open_files='', dry_run=False,
@@ -193,6 +209,7 @@ class MacMaintenanceTests(unittest.TestCase):
             self.assertTrue(wt_dirty.exists())
             self.assertTrue(wt_env.exists())
             self.assertTrue(wt_local.exists())
+            self.assertTrue(wt_forge.exists())
 
     def test_snapshot_reclamation_requires_low_disk_and_verified_remote_backup(self):
         snaps_out = (
