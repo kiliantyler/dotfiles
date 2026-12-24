@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 DISK_VOLUME = '/System/Volumes/Data'
+FORGE_DB = '.local/share/forge/kanvil/state.sqlite'
 SIM_TICKET_RE = re.compile(r'^(Talaria (?:TAL-|CI |tabletop visual TAL-)|GTA-?\d+|Cowtail[- ]COW-)')
 SIM_TICKET_MAX_AGE_SECONDS = 3 * 86400
 SIM_ERASE_MIN_BYTES = 2 * 1024**3
@@ -118,7 +119,7 @@ def active_t3_and_factory_text(home):
             con.close()
         except sqlite3.Error:
             return None
-    fac_db = home / '.local/share/t3-factory/kanvil/state.sqlite'
+    fac_db = home / FORGE_DB
     if fac_db.is_file():
         try:
             con = sqlite3.connect(f'file:{fac_db}?mode=ro', uri=True, timeout=5)
@@ -134,7 +135,7 @@ def active_t3_and_factory_text(home):
 
 def active_factory_paths(home):
     paths = set()
-    fac_db = home / '.local/share/t3-factory/kanvil/state.sqlite'
+    fac_db = home / FORGE_DB
     if not fac_db.is_file():
         return paths
     try:
