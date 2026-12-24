@@ -1,5 +1,5 @@
 {{- /* Global agent instructions, rendered per agent by dot_claude/CLAUDE.md, dot_codex/AGENTS.md and dot_gemini/GEMINI.md (Antigravity). */ -}}
-{{- /* What each agent has: change it here when an agent gains or loses a tool. mcp = the kanvil, pipeline and t3-factory servers. */ -}}
+{{- /* What each agent has: change it here when an agent gains or loses a tool. mcp = the kanvil, pipeline and forge servers. */ -}}
 {{- $mcp := dict "claude" true "codex" true "antigravity" true -}}
 {{- if not (hasKey $mcp .agent) }}{{ fail (printf "agent-instructions.md: unknown agent %q" .agent) }}{{ end -}}
 {{- $mcp = index $mcp .agent -}}
