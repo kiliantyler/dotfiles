@@ -143,10 +143,10 @@ def active_factory_paths(home):
         for (raw,) in con.execute(
             "SELECT data FROM jobs WHERE state NOT IN ('complete', 'dismissed')"
         ):
-            data = json.loads(raw)
-            for key in ('worktreePath', 'cwd'):
-                if data.get(key):
-                    paths.add(os.path.realpath(data[key]))
+            # A job has no thread, or a null one, until it launches.
+            worktree = (json.loads(raw).get('thread') or {}).get('worktreePath')
+            if worktree:
+                paths.add(os.path.realpath(worktree))
         con.close()
     except (sqlite3.Error, json.JSONDecodeError):
         return None
