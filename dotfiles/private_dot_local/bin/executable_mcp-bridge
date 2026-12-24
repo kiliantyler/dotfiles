@@ -7,4 +7,5 @@ export PATH="$HOME/.local/share/mise/shims:$PATH"
 MCP_AUTH=$(python3 "$HOME/.codex/skills/secret-drop/scripts/secret_drop.py" headers --name "$1" |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["Authorization"])')
 export MCP_AUTH
-exec npx -y mcp-remote@0.16.7 "$2" --transport http-only --header 'Authorization:${MCP_AUTH}'
+exec npx -y mcp-remote@0.16.7 "$2" --transport http-only --header 'Authorization:${MCP_AUTH}' \
+  --header 'X-Kanvil-Agent:antigravity'
