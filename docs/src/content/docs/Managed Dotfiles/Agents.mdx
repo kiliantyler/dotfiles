@@ -33,7 +33,7 @@ T3 Code runs Claude Code, Codex and Antigravity. Each runs `~/.agents/hooks/t3-p
 
 ## MCP servers and skills
 
-Every agent gets the same three MCP servers: kanvil, pipeline and forge. Their tokens live in Secret Drop files. Claude Code and Codex read them through a header helper. Antigravity has no header helper, so its config runs `~/.local/bin/mcp-bridge <secret name> <url>`: a stdio bridge (`mcp-remote`) that reads the token from Secret Drop and keeps it out of argv and agent config. Register a server with `agy mcp add`. Its config, `~/.gemini/config/mcp_config.json`, is app-owned and untracked, like `~/.codex/config.toml`.
+Every agent gets the same three MCP servers: kanvil, pipeline and forge. Claude Code and Codex also have xenon-status, which posts incidents to the Xenon status page. Their tokens live in Secret Drop files. Claude Code and Codex read them through a header helper. Antigravity has no header helper, so its config runs `~/.local/bin/mcp-bridge <secret name> <url>`: a stdio bridge (`mcp-remote`) that reads the token from Secret Drop and keeps it out of argv and agent config. Register a server with `agy mcp add`. Its config, `~/.gemini/config/mcp_config.json`, is app-owned and untracked, like `~/.codex/config.toml`.
 
 `run_onchange_after_link-skills` links every skill into `~/.claude/skills` (Claude Code), `~/.codex/skills` (Codex), `~/.agents/skills` (shared) and `~/.gemini/config/skills` (Antigravity).
 
