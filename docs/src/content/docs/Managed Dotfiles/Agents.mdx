@@ -199,7 +199,7 @@ Extensions are not tracked.
 
 ## Deployer registrations
 
-The Mac's deployer installs releases for every app with a file in `~/.config/deployer/conf.d/<app>.env`; each holds the app's `REPOSITORY=`. chezmoi tracks these files so a rebuilt Mac keeps every registration. `t3-factory.env.tmpl` writes its home-directory paths through `{{ .chezmoi.homeDir }}`.
+The Mac's deployer installs releases for every app with a file in `~/.config/deployer/conf.d/<app>.env`; each holds the app's `REPOSITORY=`. chezmoi tracks these files so a rebuilt Mac keeps every registration. `forge.env.tmpl` writes its home-directory paths through `{{ .chezmoi.homeDir }}`.
 
 Register a new app by writing its file, then track it:
 
