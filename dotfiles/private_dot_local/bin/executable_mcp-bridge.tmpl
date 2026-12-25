@@ -1,0 +1,543 @@
+#!{{ .chezmoi.homeDir }}/.local/share/mise/installs/bun/latest/bin/bun
+// Fast stdio-to-Streamable-HTTP MCP bridge and Secret Drop header helper.
+// Usage:
+//   mcp-bridge <secret-drop-name> <url>
+//   mcp-bridge headers --name <secret-drop-name> [--header Authorization] [--prefix "Bearer "]
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const FIELD_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const MAX_SECRET_BYTES = 32768;
+const MAX_REDIRECTS = 3;
+const MAX_ERROR_BODY = 4096;
+
+function parseAddress(address) {
+  if (typeof address !== "string" || !address) {
+    throw new Error("Secret name must be a non-empty string");
+  }
+  const dot = address.indexOf(".");
+  if (dot === -1) {
+    if (!NAME_RE.test(address)) {
+      throw new Error("Invalid Secret Drop name");
+    }
+    return address;
+  }
+  const name = address.slice(0, dot);
+  const field = address.slice(dot + 1);
+  if (!NAME_RE.test(name) || !FIELD_RE.test(field)) {
+    throw new Error("Invalid Secret Drop name");
+  }
+  return `${name}.${field}`;
+}
+
+function checkPrivateDir(dirPath) {
+  let st;
+  try {
+    st = fs.lstatSync(dirPath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return false;
+    throw new Error("Could not inspect Secret Drop storage directory");
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error("Secret Drop storage directory must be a real directory");
+  }
+  if ((st.mode & 0o077) !== 0) {
+    throw new Error("Secret Drop storage directory must be private (mode 0700)");
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    throw new Error("Secret Drop storage directory owner mismatch");
+  }
+  return true;
+}
+
+function readSecret(address) {
+  const safeAddress = parseAddress(address);
+  const home = process.env.HOME || os.homedir();
+  const root = path.join(home, ".local", "share", "secret-drop");
+  const secretsDir = path.join(root, "secrets");
+
+  if (!checkPrivateDir(root) || !checkPrivateDir(secretsDir)) {
+    return null;
+  }
+
+  const secretPath = path.join(secretsDir, `${safeAddress}.secret`);
+  const flags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW || 0) |
+    (fs.constants.O_NONBLOCK || 0);
+
+  let fd;
+  try {
+    fd = fs.openSync(secretPath, flags);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    if (err && err.code === "ELOOP") {
+      throw new Error("Credential file must not be a symlink");
+    }
+    throw new Error(`Could not open credential '${safeAddress}'`);
+  }
+
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || (st.mode & 0o777) !== 0o600) {
+      throw new Error("Credential file must be a regular private 0600 file");
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new Error("Credential file owner mismatch");
+    }
+    if (st.size > MAX_SECRET_BYTES) {
+      throw new Error("Credential file exceeds size limit");
+    }
+
+    const chunks = [];
+    const buf = Buffer.allocUnsafe(Math.min(Math.max(st.size, 64), 8192));
+    let total = 0;
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > MAX_SECRET_BYTES) {
+        throw new Error("Credential file exceeds size limit");
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+
+    let value;
+    try {
+      value = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, total));
+    } catch {
+      throw new Error("Credential file must be valid UTF-8");
+    }
+
+    if (/[\r\n\0]/.test(value)) {
+      throw new Error("A multi-line or NUL credential cannot be used in a header");
+    }
+    return value;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function runHeadersMode(args) {
+  let name = null;
+  let header = "Authorization";
+  let prefix = "Bearer ";
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--name") {
+      if (i + 1 >= args.length) throw new Error("Missing value for --name");
+      name = args[++i];
+    } else if (arg.startsWith("--name=")) {
+      name = arg.slice(7);
+    } else if (arg === "--header") {
+      if (i + 1 >= args.length) throw new Error("Missing value for --header");
+      header = args[++i];
+    } else if (arg.startsWith("--header=")) {
+      header = arg.slice(9);
+    } else if (arg === "--prefix") {
+      if (i + 1 >= args.length) throw new Error("Missing value for --prefix");
+      prefix = args[++i];
+    } else if (arg.startsWith("--prefix=")) {
+      prefix = arg.slice(9);
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+
+  if (!name) {
+    throw new Error("Usage: mcp-bridge headers --name <secret-drop-name> [--header <header>] [--prefix <prefix>]");
+  }
+
+  const value = readSecret(name);
+  if (value === null) {
+    process.stdout.write("{}\n");
+    return;
+  }
+  const out = {};
+  out[header] = prefix + value;
+  process.stdout.write(JSON.stringify(out) + "\n");
+}
+
+function hasRequestId(msg) {
+  return (
+    msg !== null &&
+    typeof msg === "object" &&
+    !Array.isArray(msg) &&
+    Object.prototype.hasOwnProperty.call(msg, "id") &&
+    msg.id !== undefined
+  );
+}
+
+function isInitializeMessage(msg) {
+  if (Array.isArray(msg)) {
+    return msg.some((item) => item && typeof item === "object" && item.method === "initialize");
+  }
+  return Boolean(msg && typeof msg === "object" && msg.method === "initialize");
+}
+
+function runBridgeMode(secretName, rawUrl) {
+  let targetUrl;
+  try {
+    targetUrl = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid MCP server URL");
+  }
+  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+    throw new Error("MCP server URL must use http:// or https://");
+  }
+
+  const token = readSecret(secretName);
+  if (!token) {
+    throw new Error(`Missing Secret Drop credential '${secretName}'`);
+  }
+
+  let sessionId = null;
+  let protocolVersion = null;
+  let initPromise = null;
+  const inFlight = new Set();
+  let closing = false;
+
+  process.stdout.on("error", (err) => {
+    if (err && err.code === "EPIPE") {
+      process.exit(0);
+    }
+  });
+
+  function writeJsonLine(value) {
+    process.stdout.write(JSON.stringify(value) + "\n");
+  }
+
+  function recordProtocolVersion(payload, capture) {
+    if (!capture || !payload || typeof payload !== "object") return;
+    const items = Array.isArray(payload) ? payload : [payload];
+    for (const item of items) {
+      if (
+        item &&
+        typeof item === "object" &&
+        item.result &&
+        typeof item.result === "object" &&
+        typeof item.result.protocolVersion === "string" &&
+        item.result.protocolVersion
+      ) {
+        protocolVersion = item.result.protocolVersion;
+      }
+    }
+  }
+
+  function buildHeaders(includeJsonBody) {
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "X-Kanvil-Agent": "antigravity",
+      Accept: "application/json, text/event-stream",
+    };
+    if (includeJsonBody) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (sessionId) {
+      headers["Mcp-Session-Id"] = sessionId;
+    }
+    if (protocolVersion) {
+      headers["MCP-Protocol-Version"] = protocolVersion;
+    }
+    return headers;
+  }
+
+  async function fetchSameOrigin(method, body, signal) {
+    let currentUrl = targetUrl;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const res = await fetch(currentUrl.href, {
+        method,
+        headers: buildHeaders(body !== undefined),
+        body,
+        redirect: "manual",
+        signal,
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        if (!location || hop === MAX_REDIRECTS) {
+          throw new Error(`Unexpected redirect (${res.status})`);
+        }
+        const nextUrl = new URL(location, currentUrl);
+        if (nextUrl.origin !== targetUrl.origin) {
+          throw new Error("Refusing cross-origin redirect");
+        }
+        if (res.body) {
+          res.body.cancel().catch(() => {});
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      return res;
+    }
+    throw new Error("Too many redirects");
+  }
+
+  async function readBoundedText(res) {
+    if (!res.body) return "";
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let text = "";
+    try {
+      while (text.length < MAX_ERROR_BODY) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+    return text.slice(0, MAX_ERROR_BODY);
+  }
+
+  async function streamSse(res, captureProtocolVersion) {
+    if (!res.body) return;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let dataLines = [];
+
+    const dispatchEvent = () => {
+      if (dataLines.length === 0) return;
+      const payload = dataLines.join("\n");
+      dataLines = [];
+      if (!payload.trim()) return;
+      try {
+        const parsed = JSON.parse(payload);
+        recordProtocolVersion(parsed, captureProtocolVersion);
+        writeJsonLine(parsed);
+      } catch {
+        process.stderr.write("mcp-bridge: ignored non-JSON SSE event\n");
+      }
+    };
+
+    const handleLine = (line) => {
+      if (line === "") {
+        dispatchEvent();
+        return;
+      }
+      if (line.startsWith(":")) return;
+      if (line.startsWith("data:")) {
+        let val = line.slice(5);
+        if (val.startsWith(" ")) val = val.slice(1);
+        dataLines.push(val);
+      }
+    };
+
+    const drainBuffer = (final) => {
+      let start = 0;
+      for (let i = 0; i < buffer.length; i++) {
+        const ch = buffer.charCodeAt(i);
+        if (ch === 10) {
+          handleLine(buffer.slice(start, i));
+          start = i + 1;
+        } else if (ch === 13) {
+          if (i + 1 < buffer.length) {
+            handleLine(buffer.slice(start, i));
+            if (buffer.charCodeAt(i + 1) === 10) i++;
+            start = i + 1;
+          } else if (final) {
+            handleLine(buffer.slice(start, i));
+            start = i + 1;
+          } else {
+            break;
+          }
+        }
+      }
+      buffer = buffer.slice(start);
+      if (final) {
+        if (buffer.length > 0) {
+          handleLine(buffer);
+          buffer = "";
+        }
+        dispatchEvent();
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      drainBuffer(false);
+    }
+    buffer += decoder.decode();
+    drainBuffer(true);
+  }
+
+  function sendJsonRpcError(msg, message) {
+    if (!hasRequestId(msg)) return;
+    writeJsonLine({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: {
+        code: -32000,
+        message,
+      },
+    });
+  }
+
+  async function forwardMessage(rawLine, msg, isInit, waitForInit) {
+    try {
+      if (waitForInit) {
+        await waitForInit;
+      }
+      const res = await fetchSameOrigin("POST", rawLine);
+      const returnedSession = res.headers.get("mcp-session-id");
+      if (returnedSession) {
+        sessionId = returnedSession;
+      } else if (res.status === 404 && sessionId) {
+        sessionId = null;
+      }
+
+      if (res.status === 202 || res.status === 204) {
+        if (res.body) {
+          await res.body.cancel().catch(() => {});
+        }
+        return;
+      }
+
+      if (!res.ok) {
+        const errBody = (await readBoundedText(res)).trim();
+        if (errBody) {
+          try {
+            const parsedErr = JSON.parse(errBody);
+            if (
+              parsedErr &&
+              typeof parsedErr === "object" &&
+              parsedErr.jsonrpc === "2.0" &&
+              parsedErr.error &&
+              Object.prototype.hasOwnProperty.call(parsedErr, "id")
+            ) {
+              writeJsonLine(parsedErr);
+              return;
+            }
+          } catch {
+            // Fall through to synthetic JSON-RPC error.
+          }
+        }
+        const summary = errBody ? errBody.replace(/\s+/g, " ").slice(0, 240) : "";
+        const errMsg = summary ? `HTTP ${res.status}: ${summary}` : `HTTP ${res.status}`;
+        process.stderr.write(`mcp-bridge: ${errMsg}\n`);
+        sendJsonRpcError(msg, errMsg);
+        return;
+      }
+
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+      if (contentType.includes("text/event-stream")) {
+        await streamSse(res, isInit);
+        return;
+      }
+
+      const text = await res.text();
+      if (!text.trim()) return;
+      try {
+        const parsed = JSON.parse(text);
+        recordProtocolVersion(parsed, isInit);
+        writeJsonLine(parsed);
+      } catch {
+        const errMsg = "Invalid JSON response from MCP server";
+        process.stderr.write(`mcp-bridge: ${errMsg}\n`);
+        sendJsonRpcError(msg, errMsg);
+      }
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : "Request failed";
+      process.stderr.write(`mcp-bridge: ${detail}\n`);
+      sendJsonRpcError(msg, detail);
+    }
+  }
+
+  function handleLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      writeJsonLine({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      });
+      return;
+    }
+
+    const isInit = isInitializeMessage(msg);
+    const waitForInit = isInit ? null : initPromise;
+    const task = forwardMessage(trimmed, msg, isInit, waitForInit);
+    if (isInit) {
+      initPromise = task;
+    }
+    inFlight.add(task);
+    task.finally(() => {
+      inFlight.delete(task);
+    });
+  }
+
+  async function shutdown() {
+    if (closing) return;
+    closing = true;
+    if (inFlight.size > 0) {
+      await Promise.allSettled([...inFlight]);
+    }
+    if (sessionId) {
+      try {
+        const res = await fetchSameOrigin("DELETE", undefined, AbortSignal.timeout(1000));
+        if (res.body) {
+          await res.body.cancel().catch(() => {});
+        }
+      } catch {
+        // Best-effort session teardown.
+      }
+    }
+    process.stdout.write("", () => process.exit(0));
+  }
+
+  let lineBuf = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    lineBuf += chunk;
+    let idx;
+    while ((idx = lineBuf.indexOf("\n")) !== -1) {
+      let line = lineBuf.slice(0, idx);
+      lineBuf = lineBuf.slice(idx + 1);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      handleLine(line);
+    }
+  });
+  process.stdin.on("end", () => {
+    if (lineBuf.length > 0) {
+      const rest = lineBuf.endsWith("\r") ? lineBuf.slice(0, -1) : lineBuf;
+      lineBuf = "";
+      handleLine(rest);
+    }
+    shutdown();
+  });
+
+  process.on("SIGTERM", () => process.exit(0));
+  process.on("SIGINT", () => process.exit(0));
+}
+
+try {
+  const args = process.argv.slice(2);
+  if (args[0] === "headers") {
+    runHeadersMode(args.slice(1));
+  } else if (args.length === 2 && !args[0].startsWith("-")) {
+    runBridgeMode(args[0], args[1]);
+  } else {
+    process.stderr.write(
+      "Usage: mcp-bridge <secret-drop-name> <url>\n" +
+        "       mcp-bridge headers --name <secret-drop-name> [--header <header>] [--prefix <prefix>]\n"
+    );
+    process.exit(2);
+  }
+} catch (err) {
+  const msg = err instanceof Error && err.message ? err.message : "mcp-bridge failed";
+  process.stderr.write(`mcp-bridge: ${msg}\n`);
+  process.exit(1);
+}

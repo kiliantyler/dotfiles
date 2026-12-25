@@ -15,7 +15,7 @@ Every file chezmoi writes into `~`, grouped by what it configures.
 | `~/.local/bin/test-pool`, `~/.local/agent-bin/xcodebuild`, `xcrun`, `swift` | `private_dot_local/bin/executable_test-pool`, `private_dot_local/agent-bin/symlink_*` | [Agents](/managed-dotfiles/agents#apple-build-and-test-queue) |
 | `~/.config/agent-path.sh`                          | `private_dot_config/agent-path.sh`                       | [Shell](/managed-dotfiles/shell#how-the-wrapper-gets-on-path) |
 | `~/.agents/hooks/`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json` | `dot_agents/hooks/`, `dot_codex/hooks.json`, `dot_gemini/config/hooks.json` | [Agents](/managed-dotfiles/agents#t3-pr-watch-hooks) |
-| `~/.local/bin/mcp-bridge`                          | `private_dot_local/bin/executable_mcp-bridge`            | [Agents](/managed-dotfiles/agents#mcp-servers-and-skills) |
+| `~/.local/bin/mcp-bridge`                          | `private_dot_local/bin/executable_mcp-bridge.tmpl`       | [Agents](/managed-dotfiles/agents#mcp-servers-and-skills) |
 | `~/.local/bin/mac-maintenance`                     | `private_dot_local/bin/executable_mac-maintenance`       | [Homebrew](/management-tools/homebrew#nightly-mac-maintenance) |
 | `~/.hushlogin`                                      | `empty_dot_hushlogin`                                    | [Shell](/managed-dotfiles/shell)       |
 | `~/.default-python-packages`                        | `dot_default-python-packages`                            | [mise](/management-tools/mise)         |

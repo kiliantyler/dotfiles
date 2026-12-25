@@ -33,7 +33,12 @@ T3 Code runs Claude Code, Codex and Antigravity. Each runs `~/.agents/hooks/t3-p
 
 ## MCP servers and skills
 
-Every agent gets the same three MCP servers: kanvil, pipeline and forge. Claude Code and Codex also have xenon-status, which posts incidents to the Xenon status page. Their tokens live in Secret Drop files. Claude Code and Codex read them through a header helper. Antigravity has no header helper, so its config runs `~/.local/bin/mcp-bridge <secret name> <url>`: a stdio bridge (`mcp-remote`) that reads the token from Secret Drop and keeps it out of argv and agent config. It also sends `X-Kanvil-Agent: antigravity`, so Kanvil can show Antigravity as the author of its changes; Claude Code and Codex are recognized by their own User-Agent. Register a server with `agy mcp add`. Its config, `~/.gemini/config/mcp_config.json`, is app-owned and untracked, like `~/.codex/config.toml`.
+Every agent gets the same three MCP servers: kanvil, pipeline and forge. Claude Code and Codex also have xenon-status, which posts incidents to the Xenon status page. Their tokens live in Secret Drop files (`~/.local/share/secret-drop/secrets/*.secret`, mode `0600`). `~/.local/bin/mcp-bridge` is a direct Bun script (rendered with the mise `bun` binary path so it skips mise shims, Python and `npx`) that serves two roles from one Secret Drop reader:
+
+- **Antigravity**: `~/.local/bin/mcp-bridge <secret name> <url>` bridges stdio JSON-RPC to MCP Streamable HTTP (`POST`, `Accept: application/json, text/event-stream`, SSE and JSON responses, `Mcp-Session-Id` and `MCP-Protocol-Version` tracking, `202` notifications, and `DELETE` on EOF), sending `Authorization: Bearer …` and `X-Kanvil-Agent: antigravity` while keeping the token out of argv, logs and agent config. Register a server with `agy mcp add`. Its config, `~/.gemini/config/mcp_config.json`, is app-owned and untracked, like `~/.codex/config.toml`.
+- **Claude Code and Codex**: `~/.local/bin/mcp-bridge headers --name <secret name>` prints the `Authorization` header JSON for `headersHelper` (`~/.claude.json`) and `http_headers_helper` (`~/.codex/config.toml`), avoiding the slower Python helper and hardcoded Python version paths. Claude Code and Codex are recognized by Kanvil through their own User-Agent.
+
+`tests/test_mcp_bridge.py` covers template rendering, Secret Drop permission and symlink checks, header output, Streamable HTTP framing and error handling.
 
 `run_onchange_after_link-skills` links every skill into `~/.claude/skills` (Claude Code), `~/.codex/skills` (Codex), `~/.agents/skills` (shared) and `~/.gemini/config/skills` (Antigravity).
 
