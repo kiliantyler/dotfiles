@@ -194,24 +194,31 @@ def simlock_up():
         return False
 
 
+def full_target(data, target):
+    """Keep a request compatible even while the worker replenishes the matching full target."""
+    def matches(spec):
+        return (spec.get('platform') == 'ios' and not spec.get('physical') and not spec.get('baseline')
+                and (spec.get('model'), spec.get('osVersion')) == target)
+
+    pool = data.get('warmPool', {})
+    return (pool.get('enabled') and any(t.get('mode') == 'full' and t.get('count', 0) > 0 and matches(t)
+                                        for t in pool.get('targets', []))
+            or any(d.get('state') == 'ready' and d.get('mode') == 'full' and not d.get('physical')
+                   and matches(d.get('spec', {})) for d in data.get('devices', [])))
+
+
 def simlock_status(target=None):
     """Simlock's leases and running simulators, when its daemon is up."""
     if not simlock_up():
         return None
     try:
-        data = json.loads(subprocess.run(['simlock', 'status', '--json'], capture_output=True, text=True,
+        data = json.loads(subprocess.run(['simlock', '--local', 'status', '--json'], capture_output=True, text=True,
                                          timeout=15).stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
-        return {'error': 'simlock status --json failed'}
+        return {'error': 'simlock --local status --json failed'}
     ios = data.get('capacity', {}).get('ios', {})
-    # A ready full simulator already has every requested service. Specifying
-    # slim exceptions would make Simlock reboot it before the grant.
-    ready = any(d.get('state') == 'ready' and d.get('mode') == 'full'
-                and spec.get('platform') == 'ios' and not spec.get('physical')
-                and (spec.get('model'), spec.get('osVersion')) == target
-                for d in data.get('devices', []) if (spec := d.get('spec')))
     return {**({'warm': ios['warm']} if ios.get('warm') else {}),
-            **({'readyFull': True} if ready else {}),
+            **({'fullTarget': True} if target and full_target(data, target) else {}),
             **({'reserved': ios['reserved']} if ios.get('reserved') else {}),
             'leases': len(data.get('leases', [])), 'running': ios.get('running'),
             'maxRunning': ios.get('maxRunning'), 'queueDepth': data.get('queueDepth')}
@@ -285,9 +292,11 @@ class Lease:
 
     def request(self, model, runtime, label, pid, keep=(), full=False):
         os.makedirs(os.path.join(STATE_DIR, 'leases'), mode=0o700, exist_ok=True)
-        mode = ['--mode', 'slim', '--except', ','.join(keep)] if keep else []
+        mode = []
         if full:
             mode = ['--mode', 'full']
+        elif keep:
+            mode = ['--mode', 'slim', '--except', ','.join(keep)]
         grant, errors = (os.path.join(STATE_DIR, 'leases', f'{pid}.{n}') for n in ('grant', 'err'))
         started, reported = time.time(), 0
         while True:
@@ -695,6 +704,29 @@ def remember_grant(state, address, target, now):
     state['grants'] = grants
 
 
+def warm_hit(grant):
+    # Simlock 0.11's iOS driver quotes zero ready time only for a ready handoff.
+    # A boot, including a reboot for slim exceptions, has a positive estimate.
+    ready = grant.get('timing', {}).get('estimatedReadyMs')
+    return None if ready is None else ready == 0
+
+
+def record_timing(state, job_id, **fields):
+    rows = state.get('timings', [])
+    row = next((r for r in rows if r['job'] == job_id), None)
+    if row is None:
+        if 'host' not in fields:
+            return  # The sample aged out while this suite ran.
+        job = next(j for j in state['jobs'] if j['id'] == job_id)
+        wait = round((time.time() - job['queued']) * 1000)
+        row = dict(job=job_id, waitMs=wait, wait_seconds=wait / 1000, startup_seconds=None,
+                   warm_hit=None, remote_fallback_reason=None)
+        state['timings'] = [*rows[-99:], row]
+    row.update(fields)
+    if 'startupMs' in fields:
+        row['startup_seconds'] = fields['startupMs'] / 1000
+
+
 def source_inputs(repo):
     """Copy current files only from enrolled build inputs. Include generated shared Xcode files."""
     import re
@@ -868,12 +900,26 @@ def worker_test(request, source):
             command = ['/opt/homebrew/bin/bash', 'scripts/test-ios', *args]
             print('{}', flush=True)
         else:
-            grant = lease.request(*request['target'], 'test-pool remote XCTest', os.getpid(), request['keep'])
+            grant = lease.request(*request['target'], 'test-pool remote XCTest', os.getpid(), request['keep'],
+                                  full=request['full'])
             env.update(grant.get('environment', {}))
-            print(json.dumps({'address': grant['device']['address']}), flush=True)
+            print(json.dumps({'address': grant['device']['address'], 'warm_hit': warm_hit(grant)}), flush=True)
             command = xctest_command('xcodebuild', use_grant(args, grant))
         proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=sys.stderr, start_new_session=True)
-        return proc.wait()
+        startup = {}
+        if not request['runner']:
+            # The remote staging tree is gone by the time the result bundle reaches the client.
+            for row, _, deadline in startup_samples('tests.xcresult'):
+                if 'startupMs' in row:
+                    startup = {k: row[k] for k in ('installMs', 'startupMs')}
+                    break
+                if proc.returncode is not None or time.monotonic() >= deadline:
+                    break
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        return proc.wait(), startup
     finally:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
@@ -895,16 +941,17 @@ def worker(source):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
+            return print('declined', flush=True)
         if not simlock_up() or pressure_level() != 1:
-            return
+            return print('declined', flush=True)
         info = json.loads(subprocess.check_output(['simlock', '--local', 'status', '--json'], timeout=10))
         if (info['leases'] or info['queueDepth'] or info['capacity']['global']['reserved']
                 or info['capacity']['memoryPressure']['step'] != 'none'
                 or info['load']['disk']['freeBytes'] < 12 * 2**30
                 or runtime not in simlock_catalog().get(model, [])
                 or request['xcode'] != subprocess.check_output(['xcodebuild', '-version'], timeout=10).decode()):
-            return
+            return print('declined', flush=True)
+        request['full'] = bool(request['keep']) and full_target(info, (model, runtime))
         with tempfile.TemporaryDirectory(prefix='test-pool-') as folder:
             os.chdir(folder)
             print('ready', flush=True)
@@ -915,9 +962,9 @@ def worker(source):
             cwd = Path(folder) / request['cwd']
             cwd.mkdir(exist_ok=True, parents=True)
             os.chdir(cwd)
-            status = worker_test(request, source)
+            status, startup = worker_test(request, source)
             bundle = Path('.codex-tmp/xctest/results' if request['runner'] else 'tests.xcresult')
-            print(json.dumps({'status': status, 'bundle': bundle.is_dir()}), flush=True)
+            print(json.dumps({'status': status, 'bundle': bundle.is_dir(), 'startup': startup}), flush=True)
             if bundle.is_dir():
                 # A failed guarded launch may leave a FIFO. Transfer only results and regular logs.
                 if request['runner']:
@@ -947,9 +994,41 @@ def enrolled_project():
         return
 
 
+def worker_host():
+    try:
+        host = (Path(HOME) / '.simlock/worker-host').read_text().strip()
+    except (OSError, ValueError):
+        return None
+    if host and not host.startswith('-') and not any(c.isspace() for c in host):
+        return host
+
+
+def worker_command(host, code):
+    import shlex
+    command = ('export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/opt/homebrew/bin:$PATH"; '
+               'exec python3 -IS -u -c ' + shlex.quote(code))
+    return ['ssh', '-T', '-oForwardAgent=no', '-oBatchMode=yes', '-oConnectTimeout=5',
+            '-oServerAliveInterval=15', '-oServerAliveCountMax=3', host, command]
+
+
+def remote_health():
+    host = worker_host()
+    if not host:
+        return {'host': None, 'status': 'not configured'}
+    # Probe the worker socket without starting a daemon, requesting a lease or sending project data.
+    probe = ("import os,socket; s=socket.socket(socket.AF_UNIX); s.settimeout(1); "
+             "s.connect(os.path.join(os.getenv('SIMLOCK_HOME') or os.path.expanduser('~/.simlock'), 'daemon.sock'))")
+    try:
+        result = subprocess.run(worker_command(host, probe), timeout=7, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        reachable = result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        reachable = False
+    return {'host': host, 'status': 'reachable' if reachable else 'unreachable'}
+
+
 def overflow(args, target, busy, job_id, repo, runner=False, status=None):
     """Only consider trusted clones configured on this Mac. Never replay a dispatched test."""
-    import shlex
     mode = os.getenv('TEST_POOL_HOST', 'auto')
     allowed = set(repo.get('env', ()))
     if runner:
@@ -969,8 +1048,8 @@ def overflow(args, target, busy, job_id, repo, runner=False, status=None):
         if not plan or not plan[2]:
             return
         rewritten, result, files = plan
-        host = (Path(HOME) / '.simlock/worker-host').read_text().strip()
-        if not host or host.startswith('-') or any(c.isspace() for c in host):
+        host = worker_host()
+        if not host:
             return
         request = {'args': rewritten, 'target': target, 'keep': repo.get('keep', []),
                    'cwd': '' if '-xctestrun' in args else repo['cwd'], 'runner': runner,
@@ -978,15 +1057,12 @@ def overflow(args, target, busy, job_id, repo, runner=False, status=None):
                    'xcode': subprocess.check_output([real_tool('xcodebuild'), '-version'], timeout=10).decode()}
         # Send this same lease implementation with each job. No remote checkout or service to keep in sync.
         code = Path(__file__).read_text()
-        command = ('export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/opt/homebrew/bin:$PATH"; '
-                   'exec python3 -IS -u -c ' + shlex.quote(
-                       "import sys,json; __name__='remote'; source=json.loads(sys.stdin.buffer.readline()); exec(source); worker(source)"))
-        ssh = subprocess.Popen(['ssh', '-T', '-oForwardAgent=no', '-oBatchMode=yes', '-oConnectTimeout=5',
-                                '-oServerAliveInterval=15', '-oServerAliveCountMax=3', host, command],
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        command = worker_command(host, "import sys,json; __name__='remote'; "
+                                      "source=json.loads(sys.stdin.buffer.readline()); exec(source); worker(source)")
+        ssh = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         say('remote preparation unavailable')
-        return
+        return 'preparation failed'
     try:
         try:
             ssh.stdin.write(json.dumps(code).encode() + b'\n')
@@ -994,20 +1070,28 @@ def overflow(args, target, busy, job_id, repo, runner=False, status=None):
             ssh.stdin.flush()
         except BrokenPipeError:
             say('remote connection failed before dispatch')
-            return
-        if not select.select([ssh.stdout], [], [], 30)[0] or ssh.stdout.readline() != b'ready\n':
+            return 'unreachable'
+        if not select.select([ssh.stdout], [], [], 30)[0]:
+            say('remote worker timed out')
+            return 'timeout'
+        response = ssh.stdout.readline()
+        if response != b'ready\n':
             say('remote worker unavailable')
-            return
+            return 'declined' if response == b'declined\n' else 'unreachable'
         say(f'#{job_id} remote {target[0]} ({target[1]}) on {host}')
         with Locked() as state:
             job = next(j for j in state['jobs'] if j['id'] == job_id)
             job.update(state='remote', started=time.time())
         send_tree(ssh.stdin, files)
         grant = json.loads(ssh.stdout.readline())
-        if not runner:
-            with Locked() as state:
+        with Locked() as state:
+            record_timing(state, job_id, host=host, warm_hit=grant.get('warm_hit'))
+            if not runner:
                 remember_grant(state, grant['address'], target, time.time())
         reply = json.loads(ssh.stdout.readline())
+        if startup := reply['startup']:
+            with Locked() as state:
+                record_timing(state, job_id, installMs=startup['installMs'], startupMs=startup['startupMs'])
         if reply['bundle']:
             result.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=result.parent) as folder:
@@ -1085,7 +1169,10 @@ def project_runner(script, args):
                 target = model, max(runtimes, key=version)
                 job_id, busy = register_lease(config, time.time(), 'scripts/test-ios', {'leased': 1}, target)
                 try:
-                    overflow(args, target, busy, job_id, repo, runner=True)
+                    fallback = overflow(args, target, busy, job_id, repo, runner=True)
+                    if os.getenv('TEST_POOL_HOST') != 'remote':
+                        with Locked() as state:
+                            record_timing(state, job_id, host='local', remote_fallback_reason=fallback)
                 finally:
                     with Locked() as state:
                         state['jobs'] = [j for j in state['jobs'] if j['id'] != job_id]
@@ -1109,6 +1196,7 @@ def wrap(tool, args):
         if handler is not signal.SIG_IGN:
             signal.signal(sig, on_signal)
     pid, queued, job_id, reported, lease, grant = os.getpid(), time.time(), None, 0, Lease(), None
+    fallback = None
     try:
         target = simlock_target(need, args, config) if 'sim' in need['classes'] else None
         if required and (not config['enabled'] or not target):
@@ -1132,11 +1220,12 @@ def wrap(tool, args):
             status = (simlock_status(target) or {}) if project.get('keep') else {}
             if not need['destinations'][0].get('id'):
                 if project and (tool == 'xcodebuild' or args[:1] == ['xcodebuild']):
-                    overflow(args if tool == 'xcodebuild' else args[1:], target, busy, job_id, project, status=status)
+                    fallback = overflow(args if tool == 'xcodebuild' else args[1:], target, busy, job_id, project,
+                                        status=status)
                 if os.getenv('TEST_POOL_HOST') == 'remote':
                     sys.exit('test-pool: remote execution required but unavailable')
             grant = lease.request(*target, f'test-pool #{job_id} {need["label"]}', pid, project.get('keep'),
-                                  full=status.get('readyFull', False))
+                                  full=status.get('fullTarget', False))
             address = grant['device']['address'].upper()
             args = use_grant(args, grant)
             with Locked() as state:
@@ -1163,6 +1252,9 @@ def wrap(tool, args):
                 reason = admissible(state, job, procs, config)
                 if reason is None:
                     job.update(state='running', started=now)
+                    if grant:
+                        record_timing(state, job_id, host='local', warm_hit=warm_hit(grant),
+                                      remote_fallback_reason=fallback)
                     if need['hold']:
                         job['classes'], job['devices'] = {'build': 1}, []
                         state['seq'] += 1
@@ -1205,7 +1297,7 @@ def wrap(tool, args):
                     fcntl.flock(gate, fcntl.LOCK_EX)
                 try:
                     subprocess.Popen([sys.executable, '-IS', os.path.realpath(__file__), '_observe',
-                                      str(pid), str(job_id), str(round((now - queued) * 1000)), bundle[0],
+                                      str(pid), str(job_id), bundle[0],
                                       str(gate.fileno()), address, str(round((time.time()-now)*1000))],
                                      pass_fds=(gate.fileno(),), stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -1224,19 +1316,24 @@ def snapshot():
         prune(state, procs, config, now)
         jobs = [dict(j, pid=j['owners'][0][0] if j['owners'] else None) for j in state['jobs']]
         outside = external(state, procs)
+        samples = [r['warm_hit'] for r in state.get('timings', []) if r.get('warm_hit') is not None]
     total, level = limits(config)
-    return config, total, level, jobs, outside, simlock_status(), now
+    return config, total, level, jobs, outside, simlock_status(), now, samples
 
 
 def show(waiting_only, as_json):
-    config, total, level, jobs, outside, simlock, now = snapshot()
+    config, total, level, jobs, outside, simlock, now, samples = snapshot()
     if waiting_only:
         jobs = [j for j in jobs if j['state'] == 'waiting']
     fields = ('id', 'state', 'label', 'classes', 'devices', 'pid', 'cwd', 'queued', 'started')
     rows = [{k: j[k] for k in fields} for j in jobs]
+    health = None if waiting_only else remote_health()
+    hits = sum(samples)
     if as_json:
         print(json.dumps(rows if waiting_only else {'config': config, 'total': total, 'pressure': level,
-                                                    'jobs': rows, 'external': outside, 'simlock': simlock},
+                                                    'jobs': rows, 'external': outside, 'simlock': simlock,
+                                                    'remote': health,
+                                                    'warm_hits': {'hits': hits, 'samples': len(samples)}},
                          indent=2))
         return
     if not waiting_only:
@@ -1246,6 +1343,9 @@ def show(waiting_only, as_json):
         pressure = {1: 'normal', 2: 'warn', 4: 'critical'}.get(level, str(level))
         print(f'{"enabled" if config["enabled"] else "DISABLED"}; {use}; '
               f'total {sum(units(j) for j in running)}/{total} (memory pressure {pressure})')
+        print('remote XCTest:', *filter(None, (health['host'], health['status'])))
+        print(f'warm hits: {hits}/{len(samples)} ({hits/len(samples):.0%})' if samples
+              else 'warm hits: no samples')
         for p in outside:
             counts = 'counts toward the total' if p['counted'] and config['outside'] else 'not counted'
             print(f'outside the queue: {p["label"]} pid {p["pid"]} ({counts})')
@@ -1301,7 +1401,7 @@ def doctor():
             real, ok = 'MISSING', False
         print(f'{tool}: {"queued through " + first if wrapped else "not queued in this shell"}; real {real}')
     try:
-        config, total, level, jobs, outside, simlock, _ = snapshot()
+        config, total, level, jobs, outside, simlock, _, _ = snapshot()
         print(f'state {STATE_DIR}: {len(jobs)} live job(s) after pruning; total limit {total} at pressure {level}; '
               f'{sum(p["counted"] for p in outside)} build(s) and {sum(not p["counted"] for p in outside)} '
               'test run(s) outside the queue')
@@ -1317,14 +1417,12 @@ def doctor():
     return 0 if ok else 1
 
 
-def observe_startup(parent, job, wait_ms, bundle, gate, device, gate_ms):
+def startup_samples(bundle):
     """Follow this launch's staged logs without retaining application output."""
     import re
     staging = Path(bundle) / 'Staging'
-    watch = os.getenv('TEST_POOL_WATCH_SPRINGBOARD') == '1'
     app = os.getenv('TEST_POOL_WATCH_APP', '').encode()
-    marker = Path(bundle + '.springboard.json')
-    row = dict(job=job, waitMs=wait_ms, gateMs=gate_ms, springboardStalls=0, appStalls=0)
+    row = dict(springboardStalls=0, appStalls=0)
     startup = re.compile(rb'^(\d\d):(\d\d):(\d\d)\.(\d{3}) \S+ (?:\S+: )?'
                          rb'(Installing app at path:|Installed app at path:|Notifying test runner ready)')
     case = re.compile(rb"^Test Case '-\[(\w+)\.(\w+) (\w+)\]' (started|passed|failed|skipped)")
@@ -1332,7 +1430,7 @@ def observe_startup(parent, job, wait_ms, bundle, gate, device, gate_ms):
     offsets, active, times = {}, {}, {}
     # A missing marker must never serialize whole suites.
     deadline = time.monotonic() + 180
-    while os.getppid() == parent:
+    while True:
         changed = False
         for path in staging.glob('*/Diagnostics/*/*/Session-*.log'):
             try:
@@ -1376,13 +1474,21 @@ def observe_startup(parent, job, wait_ms, bundle, gate, device, gate_ms):
                                 changed = True
             except OSError:
                 active.pop(path, None)
+        yield row if changed else {}, active, deadline
+
+
+def observe_startup(parent, job, bundle, gate, device, gate_ms):
+    watch = os.getenv('TEST_POOL_WATCH_SPRINGBOARD') == '1'
+    marker = Path(bundle + '.springboard.json')
+    for row, active, deadline in startup_samples(bundle):
+        if os.getppid() != parent:
+            return
         if gate is not None and time.monotonic() >= deadline:
             os.close(gate)
             gate = None
-        if changed:
+        if row:
             with Locked() as state:
-                rows = [r for r in state.get('timings', []) if r['job'] != job]
-                state['timings'] = [*rows[-99:], row]
+                record_timing(state, job, gateMs=gate_ms, **row)
             if len(active) == 1:
                 name, counts = next(iter(active.values()))
                 app_stalled = len(counts.get('appStalls', ())) >= 2
@@ -1414,7 +1520,7 @@ def main():
         project_runner(args[1], args[2:])
     command = args[0] if args else 'status'
     if command == '_observe':
-        observe_startup(int(args[1]), int(args[2]), int(args[3]), args[4], int(args[5]), args[6], int(args[7]))
+        observe_startup(int(args[1]), int(args[2]), args[3], int(args[4]), args[5], int(args[6]))
     elif command == 'timings':
         with Locked() as state:
             print(json.dumps(state.get('timings', []), indent=2))

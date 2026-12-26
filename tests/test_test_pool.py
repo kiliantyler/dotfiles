@@ -40,6 +40,11 @@ if [ "$FAKE_TAG" = worker ]; then
         [ -f Example.xcodeproj/project.pbxproj ] && [ "$TEST_RUNNER_UI_TESTING" = 1 ] || exit 83
     fi
     mkdir tests.xcresult
+    if [ -f "$FAKE_DIR/startup" ]; then
+        session=tests.xcresult/Staging/1_Test/Diagnostics/Action/Runner
+        mkdir -p "$session"
+        cp "$FAKE_DIR/startup" "$session/Session-test.log"
+    fi
     if [ "$1" = test ]; then
         cp Source.swift tests.xcresult/evidence || exit 81
     else
@@ -59,11 +64,12 @@ exit "${FAKE_STATUS:-0}"
 SIMLOCK = r'''#!/opt/homebrew/bin/bash
 echo "$*" >> "$FAKE_DIR/simlock-calls"
 case "$1 $2" in
-  "--local status") exec echo '{"load":{"disk":{"freeBytes":30000000000}},"leases":[],"capacity":{"global":{"reserved":0},"memoryPressure":{"step":"none"}},"queueDepth":0}' ;;
-  "--local catalog") exec cat "$FAKE_DIR/catalog.json" ;;
-  "status --json") [ ! -f "$FAKE_DIR/status.json" ] || exec cat "$FAKE_DIR/status.json"
+  "--local status"|"status --json")
+                   if [ "$FAKE_TAG" = worker ]; then exec echo '{"load":{"disk":{"freeBytes":30000000000}},"leases":[],"capacity":{"global":{"reserved":0},"memoryPressure":{"step":"none"}},"queueDepth":0}'; fi
+                   [ ! -f "$FAKE_DIR/status.json" ] || exec cat "$FAKE_DIR/status.json"
                    [ ! -f "$FAKE_DIR/idle" ] || exec echo '{"leases":[],"capacity":{"ios":{"running":0}},"queueDepth":0}'
                    exec echo '{"leases":[{}],"capacity":{"ios":{"running":1,"maxRunning":2}},"queueDepth":0}' ;;
+  "--local catalog") exec cat "$FAKE_DIR/catalog.json" ;;
 esac
 while [ $# -gt 0 ]; do case $1 in --device) model=$2 ;; --os) os=$2 ;; --bind-pid) bound=$2 ;; esac; shift; done
 log() { echo "$*" >> "$FAKE_DIR/simlock-events"; }
@@ -75,7 +81,7 @@ trap 'if [ -n "$address" ]; then log ended $address; else log withdrawn $model; 
 @NAP@while [ -e "$FAKE_DIR/simlock-busy" ]; do nap; done
 address=$(printf 'AAAAAAAA-0000-0000-0000-%012d' "$bound")  # one device per holder, like Simlock
 log granted $address $model $os $bound
-echo "{\"device\":{\"address\":\"$address\"},\"environment\":{\"SIMLOCK_IOS_DEVICE_SET\":\"/simlock-set\"},\"lease\":{}}"
+echo "{\"device\":{\"address\":\"$address\"},\"environment\":{\"SIMLOCK_IOS_DEVICE_SET\":\"/simlock-set\"},\"lease\":{},\"timing\":{\"estimatedReadyMs\":${FAKE_READY_MS:-60500}}}"
 while kill -0 "$bound" 2>/dev/null; do nap; done
 log ended $address
 '''.replace('@NAP@', NAP)
@@ -402,7 +408,7 @@ class Lifecycle(Pool):
         self.simlock_daemon()
         self.assertEqual(json.loads(self.pool('status', '--json'))['simlock'],
                          {'leases': 1, 'running': 1, 'maxRunning': 2, 'queueDepth': 0})
-        self.assertEqual((self.fake / 'simlock-calls').read_text(), 'status --json\n')
+        self.assertEqual((self.fake / 'simlock-calls').read_text(), '--local status --json\n')
 
     def test_status_names_jobs_without_their_arguments(self):
         build = self.start('build', 'xcodebuild', 'build', '-scheme', 'Secret', 'TOKEN=hunter2')
@@ -461,18 +467,24 @@ class SimlockRoute(Pool):
         self.until_ended(address)
 
     def test_local_runner_timing_tracks_the_first_install_and_readiness_across_midnight(self):
-        run = self.named('timed')
+        run = self.named('timed', FAKE_READY_MS='0')
         self.until_started('timed')
         self.session_log('timed').write_text(
             "23:59:58.000 xcodebuild[1:2] id: Installing app at path: /private/Runner.app and options: {\n"
             "00:00:03.500 xcodebuild[1:2] id: Installed app at path: /private/Runner.app and options: {\n"
             "00:00:05.000 Runner[2:3] Notifying test runner ready\n"
             "00:00:06.000 xcodebuild[1:2] id: Installing app at path: /private/App.app and options: {\n")
-        self.until(lambda: json.loads(self.pool('timings')), 'startup sample')
+        self.until(lambda: any('startupMs' in row for row in json.loads(self.pool('timings'))), 'startup sample')
         self.finish(run)
         rows = json.loads(self.pool('timings'))
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]['installMs'], rows[0]['startupMs']), (5500, 7000))
+        row = rows[0]
+        self.assertEqual(row.get('startup_seconds'), 7)
+        self.assertEqual(row['wait_seconds'], row['waitMs'] / 1000)
+        self.assertIs(row['warm_hit'], True)
+        self.assertEqual(row['host'], 'local')
+        self.assertIn('warm hits: 1/1', self.pool('status'))
         self.assertNotIn('/private', str(rows))
 
     def test_killing_the_command_group_still_returns_the_lease(self):
@@ -696,9 +708,17 @@ eval "${command#*; }"
         self.assertEqual(set(self.started()), {'worker'})
         self.assertIn('-DVTSimulatorSetLocation=/simlock-set', (self.fake / 'args-worker').read_text())
         self.assertIn('ended ', (self.fake / 'simlock-events').read_text())
+        rows = json.loads(self.pool('timings'))
+        self.assertEqual([row['host'] for row in rows], ['worker'])
+        self.assertIs(rows[0]['warm_hit'], False)
+        self.assertIsNone(rows[0]['remote_fallback_reason'])
+        self.assertIn('remote XCTest: worker reachable', self.pool('status'))
 
     def test_idle_host_keeps_its_build_with_bounded_jobs_and_requested_simulator_services(self):
-        (self.fake / 'idle').touch()
+        (self.fake / 'status.json').write_text(json.dumps({
+            'warmPool': {'enabled': True, 'targets': [
+                {'mode': 'full', 'model': 'iPhone', 'platform': 'ios', 'osVersion': '27.1', 'count': 1},
+                {'mode': 'slim', 'model': 'iPhone', 'platform': 'ios', 'osVersion': '27.3', 'count': 1}]}}))
         run = self.start('run', 'xcodebuild', *self.args, '-jobs', '8')
         self.until_started('run')
         args = (self.fake / 'args-run').read_text().splitlines()
@@ -718,7 +738,23 @@ eval "${command#*; }"
         self.assertIn('--mode full', (self.fake / 'simlock-calls').read_text())
         self.finish(run)
 
+    def test_replenishing_full_target_keeps_the_request_eligible_for_a_warm_grant(self):
+        (self.fake / 'status.json').write_text(json.dumps({
+            'queueDepth': 1, 'warmPool': {'enabled': True, 'targets': [
+                {'mode': 'full', 'model': 'iPhone', 'platform': 'ios', 'osVersion': '27.3',
+                 'origin': 'configured', 'count': 1, 'ready': 0, 'booting': 1}]}}))
+        run = self.start('run', 'xcodebuild', *self.args, TEST_POOL_HOST='local')
+        self.until_started('run')
+        self.assertIn('--mode full', (self.fake / 'simlock-calls').read_text())
+        self.finish(run)
+        # A compatible request can still lose the warm device to another waiter.
+        self.assertIs(json.loads(self.pool('timings'))[0]['warm_hit'], False)
+
     def test_busy_local_worker_sends_prebuilt_products_without_rebuilding(self):
+        (self.fake / 'startup').write_text(
+            "10:00:00.000 xcodebuild[1:2] Installing app at path: /private/Runner.app\n"
+            "10:00:01.000 xcodebuild[1:2] Installed app at path: /private/Runner.app\n"
+            "10:00:02.250 Runner[2:3] Notifying test runner ready\n")
         products = self.repo / 'Build/Products'
         products.mkdir(parents=True)
         (products / 'spec.xctestrun').write_text('prebuilt')
@@ -727,6 +763,7 @@ eval "${command#*; }"
                          str(products / 'spec.xctestrun'), *self.args[-4:])
         self.assertEqual(run.wait(CEILING), 0)
         self.assertEqual((self.repo / 'local.xcresult/evidence').read_text(), 'prebuilt')
+        self.assertEqual([r['startup_seconds'] for r in json.loads(self.pool('timings'))], [2.25])
 
     def test_unavailable_worker_keeps_original_local_lease_route(self):
         (self.fake / 'offline').touch()
@@ -735,6 +772,12 @@ eval "${command#*; }"
         self.assertTrue((self.fake / 'ssh').exists())
         self.assertIn('-DVTSimulatorSetLocation=/simlock-set', (self.fake / 'args-run').read_text())
         self.finish(run)
+        rows = json.loads(self.pool('timings'))
+        self.assertEqual([row['remote_fallback_reason'] for row in rows], ['unreachable'])
+        self.assertEqual(rows[0]['host'], 'local')
+        self.assertIsNone(rows[0]['startup_seconds'])
+        self.assertIn('remote XCTest: worker unreachable', self.pool('status'))
+        self.assertEqual(json.loads(self.pool('status', '--json'))['warm_hits'], {'hits': 0, 'samples': 1})
 
     def test_other_clones_never_contact_the_worker(self):
         other = self.repo.parent / 'other'
