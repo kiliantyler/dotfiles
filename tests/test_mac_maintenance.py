@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -95,6 +96,105 @@ class MacMaintenanceTests(unittest.TestCase):
                 self.assertEqual(check(16), ['current', 'current'])
                 self.assertEqual(check(45), [])
                 self.assertEqual(check(46), ['current', 'current'])
+
+    def agent_device_fixture(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.state = self.home / '.agent-device'
+        self.state.mkdir()
+        self.record = self.state / 'daemon.json'
+        self.record.write_text(json.dumps({'ownership': 'detached', 'pid': 43210, 'port': 52900}))
+        self.old = self.now - 2 * 86400
+        os.utime(self.record, (self.old, self.old))
+        for name in ('sessions', 'logs', 'device-claims'):
+            path = self.state / name / 'nested' / 'entry'
+            path.parent.mkdir(parents=True)
+            path.touch()
+            for item in (path, path.parent, path.parent.parent):
+                os.utime(item, (self.old, self.old))
+        self.daemon = (f'43210 1 {os.getuid()} Thu Dec 17 22:00:49 2026 '
+                       '/bin/node /tools/agent-device/dist/src/internal/daemon.js')
+        self.kill = patch.object(os, 'kill').start()
+
+    def run_agent_device_maintenance(self, *args):
+        self.agent_device_fixture()
+        for name in ('clean_simulators', 'clean_temp_and_caches', 'clean_idle_worktrees',
+                     'clean_docker', 'maybe_reclaim_snapshots'):
+            patch.object(maint, name, return_value=[]).start()
+        patch.object(maint, 'free_disk_bytes', return_value=200 * 1024**3).start()
+        patch.object(maint, 'current_user_open_files', return_value='').start()
+        patch.object(maint, 'ancestor_pids', return_value=set()).start()
+        patch.object(maint, 'run_cmd', return_value=subprocess.CompletedProcess(
+            ['ps'], 0, stdout=self.daemon + '\n')).start()
+        patch.object(Path, 'home', return_value=self.home).start()
+        patch.object(maint.time, 'time', return_value=self.now).start()
+        with patch('sys.argv', ['mac-maintenance', *args]):
+            maint.main()
+        return json.loads(maint.log.call_args.args[0])
+
+    def test_idle_agent_device_shutdown(self):
+        summary = self.run_agent_device_maintenance()
+        self.kill.assert_called_once_with(43210, signal.SIGTERM)
+        self.assertEqual(summary['agentDeviceSignaled'], [43210])
+
+    def test_agent_device_dry_run_reports_without_signaling(self):
+        summary = self.run_agent_device_maintenance('--dry-run')
+        self.kill.assert_not_called()
+        self.assertEqual(summary['agentDeviceCandidates'], [43210])
+
+    def test_agent_device_skips_managed_or_busy_processes(self):
+        self.agent_device_fixture()
+        cases = [
+            (self.daemon.replace('43210 1 ', '43210 742 '), ''),
+            (self.daemon + ' --simlock-home=/pool', ''),
+            (self.daemon.replace('/bin/node', '/bin/echo'), ''),
+            (self.daemon + '\nxcodebuild -derivedDataPath /tmp/AgentDeviceRunner-owner-43210-build', ''),
+            (self.daemon, '{"daemonPid":43210}'),
+            (self.daemon, str(self.state)),
+            (self.daemon, '127.0.0.1:52900'),
+            (self.daemon, None),
+        ]
+        for processes, active in cases:
+            with self.subTest(processes=processes, active=active), \
+                 patch.object(maint, 'other_process_args', return_value=processes):
+                self.assertEqual(maint.clean_idle_agent_device_daemons(
+                    self.home, self.now, processes, active), [])
+                self.kill.assert_not_called()
+
+    def test_agent_device_requires_matching_detached_registration(self):
+        self.agent_device_fixture()
+        info = json.loads(self.record.read_text())
+        with patch.object(maint, 'other_process_args', return_value=self.daemon):
+            for change in ({'ownership': 'embedded'}, {'pid': 1}, {'pid': 43211},
+                           {'stateDir': '/other'}, {'processStartTime': 'posix:1000'}):
+                with self.subTest(change=change):
+                    self.record.write_text(json.dumps({**info, **change}))
+                    os.utime(self.record, (self.old, self.old))
+                    self.assertEqual(maint.clean_idle_agent_device_daemons(
+                        self.home, self.now, self.daemon, ''), [])
+                    self.kill.assert_not_called()
+
+    def test_agent_device_keeps_recent_nested_activity(self):
+        self.agent_device_fixture()
+        with patch.object(maint, 'other_process_args', return_value=self.daemon):
+            for name in ('sessions', 'logs', 'device-claims'):
+                with self.subTest(name=name):
+                    path = self.state / name / 'nested' / 'entry'
+                    recent = self.now - 86400
+                    os.utime(path, (recent, recent))
+                    self.assertEqual(maint.clean_idle_agent_device_daemons(
+                        self.home, self.now, self.daemon, ''), [])
+                    self.kill.assert_not_called()
+                    os.utime(path, (self.old, self.old))
+
+    def test_agent_device_rechecks_process_lifetime_before_signaling(self):
+        self.agent_device_fixture()
+        replacement = self.daemon.replace('22:00:49', '22:01:00')
+        with patch.object(maint, 'other_process_args', return_value=replacement):
+            self.assertEqual(maint.clean_idle_agent_device_daemons(
+                self.home, self.now, self.daemon, ''), [])
+        self.kill.assert_not_called()
 
     def test_simulator_cleanup_respects_state_age_size_and_activity(self):
         with tempfile.TemporaryDirectory() as tmp:
