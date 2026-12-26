@@ -140,7 +140,7 @@ Enroll only trusted clones on a trusted worker. In the private runtime file `~/.
 }
 ```
 
-- The optional `keep` list requests Simlock slim mode for this project's leases on either Mac. On the local worker, the queue prefers a ready full simulator matching the model and runtime because applying custom slim exceptions would reboot it. Warm idle devices alone do not trigger remote execution. List the service categories the app needs. This example omits Siri, Health, personal information sync, family services and bundled app services on Simlock 0.11. Use `TEST_POOL_FULL=1` to use the worker's default mode instead. Leave out `keep` for projects that need every service.
+- The optional `keep` list requests Simlock slim mode for this project's leases on either Mac. If the worker has a ready full simulator or a full warm target matching the model and runtime, the queue requests full mode even during replenishment. Applying custom slim exceptions would force a reboot. Warm idle devices alone do not trigger remote execution. List the service categories the app needs. This example omits Siri, Health, personal information sync, family services and bundled app services on Simlock 0.11. Use `TEST_POOL_FULL=1` to use the worker's default mode instead. Leave out `keep` for projects that need every service.
 - Run from the repository root or the directory containing the enrolled project. Use `xcodebuild test` with a scheme and a named iOS simulator, or `test-without-building` with an in-tree `Build/Products/*.xctestrun`. A single project in the current directory can be inferred. The queue returns results to the requested path or prints a new path under `~/.local/state/test-pool/results/`.
 - Project builds send tracked and non-ignored working files under the listed repository-relative paths. The snapshot includes the project file, shared schemes, package resolution and declared node_modules inputs even for generated projects. Review paths for private data. List individual non-secret fixture variables in `env`. For pnpm builds, `modules` maps each package directory to an ordered list of installed dependencies to copy, with direct packages before their dependencies. Prebuilt tests send the products tree. Build-for-testing remains local so its caller can reuse the binaries.
 - The worker checks Xcode, runtime, pressure and free space, serializes SSH jobs and uses a disposable directory. It streams Xcode logs and returns the result bundle even on test failure. Disconnecting stops the remote job. Explicit device IDs, custom device sets, host-dependent options and unenrolled clones stay local.
@@ -165,7 +165,7 @@ test-pool status            # limits, use, memory pressure, outside builds, Siml
 test-pool queue --json      # waiting jobs only
 test-pool config            # effective settings
 test-pool config total 4    # change one; `test-pool config total default` restores it
-test-pool timings           # recent local XCTest startup samples as JSON
+test-pool timings           # recent XCTest admission and startup samples as JSON
 test-pool doctor            # wrappers, real tools, state, booted simulators, Simlock
 ```
 
@@ -173,7 +173,15 @@ Named iOS destinations with no OS or with `OS=latest` prefer 27.3 when the model
 
 Local leased tests with a new `-resultBundlePath` take turns installing and launching their runners. The next startup can begin when XCTest reports readiness or the first test starts. Tests then run concurrently. The gate also releases on exit or after 180 seconds if Xcode never logs readiness.
 
-`test-pool timings` shows up to 100 recent jobs. Match `job` to the queue number. `waitMs` covers admission including the lease, `gateMs` covers the startup gate and `installMs` measures first product installation. `startupMs` includes that install through XCTest readiness. `springboardStalls` counts distinct SpringBoard idle timeouts during test cases. `appStalls` counts idle timeouts for the app the runner names. Missing startup markers can leave just the stall counts and wait times. The observer reads staged logs locally and keeps only numbers in queue history.
+`test-pool status` checks SSH and the configured worker’s Simlock socket. A reachable worker can still decline a run because it is busy or incompatible. The warm hit rate counts only grants with known timing in the last 100 samples. Use `status --json` for `remote` and `warm_hits`. Checking the queue alone never contacts the worker.
+
+`test-pool timings` keeps up to 100 samples keyed by queue number (`job`). Each direct lease records admission even without a result bundle.
+
+- `host` is `local` or the configured SSH alias. `remote_fallback_reason` records a failed offload before local execution. A dispatched test is never replayed.
+- `warm_hit` is true when Simlock hands over a ready device with zero estimated ready time. A boot or reboot counts as a miss. A matching target alone does not guarantee a hit.
+- `wait_seconds` (`waitMs` in milliseconds) covers admission through the lease and local queue, or through remote upload and grant. For a project runner that acquires its own lease, the sample ends at handoff and the queue leaves unobserved lease and startup fields null.
+- `startup_seconds` (`startupMs`) runs from the first install to XCTest readiness. It stays null if the staged logs lack markers. `installMs` measures installation alone. Local `gateMs` measures the startup gate.
+- `springboardStalls` and `appStalls` count distinct idle timeouts during test cases for SpringBoard and the app the runner names. The observer keeps no application logs in queue history.
 
 Runners that support recovery can set `TEST_POOL_WATCH_SPRINGBOARD=1` for SpringBoard and `TEST_POOL_WATCH_APP` to the exact bundle identifier of the app under test. Each process needs two distinct idle timeouts within one active XCTest method to trigger recovery. One timeout from each does not count as two. The observer writes the method and device ID beside the bundle in `.xcresult.springboard.json` and interrupts that Xcode process. Application stalls include `"source": "application"` in the same file. It allows 30 seconds for Xcode to close the bundle before stopping the process. The runner controls focused retries. Set `TEST_POOL_REQUIRE_SIMLOCK=1` on those invocations to fail if the lease cannot be resolved. Other callers only collect timing data.
 

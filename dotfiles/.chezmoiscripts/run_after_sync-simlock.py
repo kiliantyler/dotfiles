@@ -45,12 +45,13 @@ def sync(home):
         "ios.simulator.audio": False,
         "warmPool.enabled": True,
         "warmPool.learn": False,
-        "warmPool.reserveRunning.ios": 1,
-        "warmPool.maxConcurrentBoots": 1,
+        # All three slots can warm when idle. Simlock evicts idle devices for other demand.
+        "warmPool.reserveRunning.ios": 0,
+        "warmPool.maxConcurrentBoots": 2,
         # Custom slim service lists require a reboot. Full targets can serve XCTest as-is.
         "warmPool.targets": [
             {"platform": "ios", "model": model, "mode": "full", "count": 1}
-            for model in ("iPad Pro 11-inch (M5)", "iPhone 18 Pro")
+            for model in ("iPad Pro 11-inch (M5)", "iPhone 18 Pro", "iPhone Duo")
         ],
         "capacity.config.limits.maxRunning": SIMULATORS,
         "capacity.config.limits.ios.maxRunning": SIMULATORS,
