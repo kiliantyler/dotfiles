@@ -55,7 +55,7 @@ Introduce a new one only when the sibling cannot express the need without contor
 
 Every code change applies the `test-audit` skill (`/Users/kilian/git/kiliantyler/skills/skills/test-audit/SKILL.md`) before it is committed, and every code review applies it to the diff under review. Each added or changed test passes its authoring gate; one that fails is removed, or its assertion moves to the contract's owner test, in the same change. A change that adds no test names, in its PR or final report, the existing owner test that proves it or the reason no contract needs one. Pruning tests outside the change's own scope is an audit task of its own.
 
-Fixing a bad test (flaky, over budget, oversized or proving nothing) **must** write its rule: the imperative clause in the skill's defect rules that would have stopped that test being written. Commit it to the skills repo in the same change or one the fix's PR links, and add a CI pattern when a diff can show the cause. Do this even when an existing rule's name already fits. A test fix without its rule is unfinished.
+Fixing a bad test (flaky, over budget, oversized or proving nothing) follows the skill's defect loop, which **must** end by preventing the next one. Take the first of these that can hold the mistake: change the shared helper so callers cannot make it, reject it with a type, lint or CI pattern, or write a lesson in the skills repo. A mistake only that test could make needs none of them. The PR names the one taken and why each earlier one did not fit. A test fix without that is unfinished.
 
 # Test failures: rerun only what failed
 
