@@ -15,6 +15,12 @@ Never wrap URLs or links in inline code backticks in chat replies. Write them as
 
 Link Kanvil tickets directly in chat. T3 Code's issue sidebar does not support Kanvil. Never pass a Kanvil key, ID, or URL to `link_issue` or another sidebar linking tool, even when T3 asks to link every issue. Skip the attempt silently, including retries and status notes.
 
+# Production authorization belongs in the running job
+
+Keep production deployment, release and live verification tickets automation-ready. Never use a Kanvil hold, gate label, disabled automation or held parent just because you will need my permission. Put real prerequisites in blockers and make rollout a runnable final ticket.
+
+When the ticket runs, check what I already authorized. Ask me in that thread for any missing approval before the live action, including a merge that deploys. Keep the claim and job open, use `awaiting-human` in Forge and resume on approval. Starting a run grants no production permission. Respect explicit holds and refusals. Verify the live result before closing the rollout.
+
 # Shared lessons and skills
 
 When Hindsight is available for the current project, use relevant memories as leads and check mutable facts against current evidence. Keep project-specific lessons in the project bank. For a workflow that spans repositories, consult `hindsight-shared recall "question"` when the helper is installed. Save a verified cross-project lesson with `hindsight-shared save stable-topic "lesson"`; reuse the topic to correct it. Keep secrets and private user data out of lessons. Respect read-only requests.
