@@ -73,11 +73,13 @@ Before every `git commit` (amend and reword included) and before creating or ret
 
 # Linux work runs on Boat
 
-Run every build, test suite, lint, render, browser check and Docker container that works on Linux through `linux-run`, without asking me: `linux-run 'bun install --frozen-lockfile && bun test'`. It copies the current repository to a disposable Ubuntu machine, installs the tool versions the repository pins, runs the command there and exits with its code. This replaces the local command wherever a repository or skill names one, and those results count as local validation. Start independent suites as separate `linux-run` calls at the same time.
+Run every build, test suite, lint, render, browser check and Docker container that works on Linux through `linux-run`, without asking me: `linux-run 'bun install --frozen-lockfile && bun test'`. It copies the current repository to an Ubuntu machine, installs the tool versions the repository pins, runs the command there and exits with its code. This replaces the local command wherever a repository or skill names one, and those results count as local validation.
+
+Machines are a shared, limited supply, so use one `linux-run` call per round of checks. Put every suite of the round in that command, install dependencies once, and run suites side by side with `&` and `wait` only when they fit in 4 CPUs and 8 GB. Never start one call per suite or shard. `linux-run` reuses warm machines between calls and sessions.
 
 - The copy holds tracked and new files, not ignored ones, and has no Git history. Install dependencies in the same command. Browser checks also need `bunx playwright-core install --with-deps --only-shell chromium webkit`.
 - Exit 75 means nothing ran, never that a test failed. Run that command on this Mac.
-- Files written there are deleted with the machine. To keep screenshots or reports, or to run several commands on one machine, use `boat new`, `boat push`, `boat exec`, `boat scp` and `boat delete`, and delete the machine when done.
+- Files written there are gone after the command, so print what you need. Only to copy screenshots or reports back, use `boat new --no-env`, `boat push`, `boat exec`, `boat scp` and `boat delete`: one machine for the whole task, deleted when done. Never use `boat run`.
 - Never send a secret, a decrypted file or cluster credentials. Before running, check that no new file Git does not ignore holds one.
 
 Keep on this Mac: Xcode, Swift and simulator work; commands that need local services, credentials, Git history or my private network; incremental checks and single tests that finish in seconds, such as `blaze check`.

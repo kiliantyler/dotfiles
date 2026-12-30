@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Run one shell command on a disposable Linux machine (Boat) with a copy of the current repository.
+# Run one shell command on a Linux machine (Boat) with a fresh copy of the current repository.
 #   linux-run 'bun install --frozen-lockfile && bun test'
 # Exits with the command's own code, or 75 when no machine ran it: run the command on this Mac instead.
 set -uo pipefail
+export BOAT_NO_UPDATE=1
 
 none() { echo "linux-run: $1. Nothing ran on Linux; run it on this Mac instead." >&2; exit 75; }
 
@@ -16,24 +17,76 @@ prefix=$(git rev-parse --show-prefix 2>/dev/null) || prefix=
 log=$(mktemp) || exit 1
 trap 'rm -f "$log"' EXIT
 
-# mise installs the tool versions the repository pins. The copy has no .git, so one commit of it gives checks that
-# call git a HEAD and a clean tree, but no history.
+# Boat limits how many machines start per hour and day, so every session shares these slots. Each file names one
+# machine, which runs one command at a time and erases itself after $idle seconds without one. 8 slots and a
+# 20-minute idle time cannot start more than 24 machines an hour (plan: 60).
+slots="1 2 3 4 5 6 7 8" idle=1200 timeout=${LINUX_RUN_TIMEOUT:-3600}
+pool=$HOME/.cache/linux-run
+mkdir -p "$pool" || exit 1
+
+# Locks slot $1 until this process, and the command it runs, end.
+claim() { exec 9>>"$pool/$1" && perl -MFcntl=:flock -e 'open my $f, ">&=", 9; exit !flock $f, LOCK_EX | LOCK_NB'; }
+
+# Sets $slot and $id to a machine only this process uses. 1: Boat refused to start one (see $log). 2: every slot is in use.
+acquire() {
+    for slot in $slots; do
+        { [ -s "$pool/$slot" ] && claim "$slot"; } || continue
+        id=$(cat "$pool/$slot")
+        if [ -n "$id" ] && boat extend "$id" --ttl $((timeout + idle)) >/dev/null 2>&1; then
+            echo "linux-run: reusing $id"
+            return 0
+        fi
+        : >"$pool/$slot"
+    done
+    for slot in $slots; do
+        { claim "$slot" && [ ! -s "$pool/$slot" ]; } || continue
+        boat new --no-env --no-snapshots --ttl $((timeout + idle)) --name linux-run --json >"$log" 2>&1 || return 1
+        id=$(grep -oE 'bx_[a-z0-9]+' "$log" | head -1)
+        echo "$id" >"$pool/$slot"
+        echo "linux-run: started $id"
+        return 0
+    done
+    return 2
+}
+
+waits=${LINUX_RUN_WAITS:-20} queued=
+until acquire; do
+    case $? in
+        1)
+            grep -qE '"code":"(limit_reached|rate_limited)"' "$log" && [ "$waits" -gt 0 ] ||
+                { cat "$log" >&2; none "Boat started no machine"; }
+            waits=$((waits - 1)) ;;
+        2) [ -n "$queued" ] || echo "linux-run: every machine is in use, waiting for one"; queued=1 ;;
+    esac
+    exec 9>&-
+    sleep 15
+done
+
+# The machine ran other commands before: end what they left running and drop their copies, but keep the tools and
+# package caches. mise installs the tool versions the repository pins. The copy has no .git, so one commit of it
+# gives checks that call git a HEAD and a clean tree, but no history.
 # shellcheck disable=SC2016  # expands on the Linux machine
-setup='export PATH="$HOME/.local/bin:$PATH" MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS=/ \
+setup='echo "linux-run: running on Linux"
+grep -lz "^LINUX_RUN=1" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3 | xargs -r kill -9 2>/dev/null
+docker ps -aq 2>/dev/null | xargs -r docker rm -f >/dev/null 2>&1
+find "$HOME/runs" -mindepth 1 -maxdepth 1 ! -name "$1" -exec sudo rm -rf {} +
+export LINUX_RUN=1 PATH="$HOME/.local/bin:$PATH" MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS=/ \
     MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=bun,node,python,go
 command -v mise >/dev/null || curl -fsSL https://mise.run | sh >/dev/null 2>&1 || { echo "linux-run: mise setup failed"; exit 1; }
 git config --global user.name linux-run && git config --global user.email linux-run@localhost
-git init -q && git add -A && git commit -qm "linux-run copy" || exit
-cd "./$1" && shift && mise install --quiet && eval "$(mise env -s bash)" && eval "$*"'
+cd "$HOME/runs/$1/$2" && git init -q && git add -A && git commit -qm "linux-run copy" || exit
+cd "./$3" && shift 3 && mise install --quiet && eval "$(mise env -s bash)" && eval "$*"'
 
-waits=${LINUX_RUN_WAITS:-20}
-while :; do
-    BOAT_NO_UPDATE=1 boat run --no-env --push "$root" --timeout "${LINUX_RUN_TIMEOUT:-3600}" -- \
-        bash -c "$setup" linux-run "$prefix" "$*" 2>&1 | tee "$log"
-    code=${PIPESTATUS[0]}
-    # Boat exits 1 when it cannot start a machine, like a failing test. It names the machine only once one is up.
-    grep -qE '^bx_[a-z0-9]+ ready' "$log" && exit "$code"
-    grep -qE '"code":"(limit_reached|rate_limited)"' "$log" && [ "$waits" -gt 0 ] || none "Boat started no machine"
-    waits=$((waits - 1))
-    sleep 15
-done
+# Gives up on this machine, so the next command starts another.
+lost() { : >"$pool/$slot"; none "$id did not take the command"; }
+
+run=$(date +%s)-$$ name=$(basename "$root")
+boat push "$id" "$root" --to "/home/user/runs/$run/$name" >"$log" 2>&1 || { cat "$log" >&2; lost; }
+# Boat prints JSON frames when its output is not a terminal.
+boat exec "$id" --json --stream --timeout "$timeout" -- bash -c "$setup" linux-run "$run" "$name" "$prefix" "$*" 2>&1 |
+    jq --unbuffered -Rrj '. as $line | try (fromjson | .data // (.error | strings + "\n") // empty) catch ($line + "\n")' | tee "$log"
+code=${PIPESTATUS[0]}
+# Boat exits 1 when it cannot reach the machine, like a failing test. The machine prints this line first.
+grep -q '^linux-run: running on Linux' "$log" || lost
+boat extend "$id" --ttl "$idle" >/dev/null 2>&1
+exit "$code"

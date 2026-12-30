@@ -27,7 +27,7 @@ Personal macOS setup managed with [chezmoi](https://www.chezmoi.io/). macOS only
 │   ├── private_dot_local/agent-bin/executable_op     # agent-only op: Connect for reads, service account otherwise
 │   ├── private_dot_local/agent-bin/symlink_{xcodebuild,xcrun,swift}  # agent-only links to test-pool
 │   ├── private_dot_local/bin/executable_test-pool    # shared queue for agents' Apple builds and tests; Simlock leases
-│   ├── private_dot_local/bin/executable_linux-run    # run a repository's Linux builds and tests on a disposable Boat machine
+│   ├── private_dot_local/bin/executable_linux-run    # run a repository's Linux builds and tests on a shared Boat machine
 │   ├── private_dot_local/bin/executable_mcp-bridge.tmpl # Bun MCP stdio bridge (Antigravity) and Secret Drop header helper (Claude/Codex)
 │   ├── private_dot_local/bin/executable_mac-maintenance # nightly certificate renewal, simulator, temp, cache, and idle worktree cleanup
 │   ├── private_dot_gitconfig.tmpl                    # one file, ssh signing with ~/.ssh/id_ed25519
