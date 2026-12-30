@@ -71,9 +71,20 @@ When a test run fails, rerun only the failing tests, selected by name (`-only-te
 
 Before every `git commit` (amend and reword included) and before creating or retitling a pull request, apply the `commit-messages` skill (`/Users/kilian/git/kiliantyler/skills/skills/commit-messages/SKILL.md`). A subject's type decides the next version: Pipeline suggests a major, minor or patch release from the subjects since the last one.
 
+# Linux work runs on Boat
+
+Run every build, test suite, lint, render, browser check and Docker container that works on Linux through `linux-run`, without asking me: `linux-run 'bun install --frozen-lockfile && bun test'`. It copies the current repository to a disposable Ubuntu machine, installs the tool versions the repository pins, runs the command there and exits with its code. This replaces the local command wherever a repository or skill names one, and those results count as local validation. Start independent suites as separate `linux-run` calls at the same time.
+
+- The copy holds tracked and new files, not ignored ones, and has no Git history. Install dependencies in the same command. Browser checks also need `bunx playwright-core install --with-deps --only-shell chromium webkit`.
+- Exit 75 means nothing ran, never that a test failed. Run that command on this Mac.
+- Files written there are deleted with the machine. To keep screenshots or reports, or to run several commands on one machine, use `boat new`, `boat push`, `boat exec`, `boat scp` and `boat delete`, and delete the machine when done.
+- Never send a secret, a decrypted file or cluster credentials. Before running, check that no new file Git does not ignore holds one.
+
+Keep on this Mac: Xcode, Swift and simulator work; commands that need local services, credentials, Git history or my private network; incremental checks and single tests that finish in seconds, such as `blaze check`.
+
 # Local validation
 
-Run builds and tests directly with each repository's documented commands on the host. Prepare its pinned toolchain and required services locally. The macOS build VM and `macos-build` wrapper are retired. Repository publication, release signing, physical-device validation and human approval gates retain their existing workflows.
+Run what stays on this Mac directly with each repository's documented commands on the host. Prepare its pinned toolchain and required services locally. The macOS build VM and `macos-build` wrapper are retired. Repository publication, release signing, physical-device validation and human approval gates retain their existing workflows.
 
 For local Rust edits, default to `blaze check` in the affected crate or workspace for incremental feedback when Blaze is installed. If Blaze is unavailable, fails, stalls, or reports incomplete checks, switch to the repository's Cargo checks. Confirm diagnostics with Cargo before changing code to satisfy Blaze. Always run the repository's required Cargo validation before delivery, even after a clean Blaze check. Keep CI, Git hooks and release builds on their documented commands.
 

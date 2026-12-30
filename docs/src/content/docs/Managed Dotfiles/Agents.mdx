@@ -90,9 +90,26 @@ Shared skills live in [`kiliantyler/skills`](https://github.com/kiliantyler/skil
 
 The global instructions send every home-directory change through the `dotfiles` skill in `kiliantyler/skills`, which walks the chezmoi workflow in this repo. They also tell agents to pass secrets by `op://` reference through `op run`, `op inject` or `op read`, which the [agent `op`](/managed-dotfiles/shell#1password-for-agents) serves without Touch ID. Under `~/.codex` only `AGENTS.md` and `hooks.json` are tracked. Codex reads the login shell from the user record and its own secrets from `~/.codex/secrets/`, which `~/.bashrc` also sources so both agents share variables.
 
+## Linux work on Boat
+
+The global instructions send every build, test and check that works on Linux to [Boat](https://docs.boat.dev), so it does not compete with Xcode and simulators on the Mac. `~/.local/bin/linux-run` (`private_dot_local/bin/executable_linux-run`) is the one command agents use:
+
+```bash
+linux-run 'bun install --frozen-lockfile && bun test'
+```
+
+It starts a disposable Ubuntu machine, copies the current repository there, installs the tool versions the repository pins with mise, runs the command from the same subfolder and deletes the machine. Boat prints the time and cost of each run.
+
+- **Copied:** tracked files and new files Git does not ignore. Ignored files such as `.env` stay on the Mac. The copy gets one commit, so it has a `HEAD` but no history.
+- **Exit code:** the command's own, or 75 when no machine ran it. Boat uses the same code for "no machine" and a failed test, so `linux-run` tells them apart.
+- **Busy account:** it retries every 15 seconds, 20 times by default (`LINUX_RUN_WAITS`), then exits 75 and the agent runs the command on the Mac.
+- **Time limit:** one hour (`LINUX_RUN_TIMEOUT`, in seconds).
+
+The Boat CLI is not managed by chezmoi. On a new Mac, run `curl -fsSL https://boat.dev/install | sh`, then `boat login`. Without it, `linux-run` exits 75 and agents work locally. `python3 -m unittest tests/test_linux_run.py` covers the exit codes and the retry.
+
 ## Local validation
 
-Codex, Claude Code and Antigravity run builds and tests directly on the host with each repository's documented commands and local services. The Tart build VM and `macos-build` wrapper are retired.
+Codex, Claude Code and Antigravity run what stays on the Mac directly on the host with each repository's documented commands and local services. The Tart build VM and `macos-build` wrapper are retired.
 
 For local Rust edits, agents use [Blaze](/management-tools/mise#optional-blaze-compiler) for incremental checks when installed. They switch to Cargo if Blaze fails, stalls or leaves checks incomplete. Cargo confirms diagnostics and remains mandatory for final validation. CI, Git hooks and release commands stay unchanged.
 

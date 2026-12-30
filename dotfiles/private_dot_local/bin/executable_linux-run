@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Run one shell command on a disposable Linux machine (Boat) with a copy of the current repository.
+#   linux-run 'bun install --frozen-lockfile && bun test'
+# Exits with the command's own code, or 75 when no machine ran it: run the command on this Mac instead.
+set -uo pipefail
+
+none() { echo "linux-run: $1. Nothing ran on Linux; run it on this Mac instead." >&2; exit 75; }
+
+case "${1:-}" in
+    "" | -h | --help) sed -n '2,4s/^# \{0,1\}//p' "$0"; exit 64 ;;
+esac
+command -v boat >/dev/null || none "Boat is not installed"
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || root=$PWD
+prefix=$(git rev-parse --show-prefix 2>/dev/null) || prefix=
+log=$(mktemp) || exit 1
+trap 'rm -f "$log"' EXIT
+
+# mise installs the tool versions the repository pins. The copy has no .git, so one commit of it gives checks that
+# call git a HEAD and a clean tree, but no history.
+# shellcheck disable=SC2016  # expands on the Linux machine
+setup='export PATH="$HOME/.local/bin:$PATH" MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS=/ \
+    MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=bun,node,python,go
+command -v mise >/dev/null || curl -fsSL https://mise.run | sh >/dev/null 2>&1 || { echo "linux-run: mise setup failed"; exit 1; }
+git config --global user.name linux-run && git config --global user.email linux-run@localhost
+git init -q && git add -A && git commit -qm "linux-run copy" || exit
+cd "./$1" && shift && mise install --quiet && eval "$(mise env -s bash)" && eval "$*"'
+
+waits=${LINUX_RUN_WAITS:-20}
+while :; do
+    BOAT_NO_UPDATE=1 boat run --no-env --push "$root" --timeout "${LINUX_RUN_TIMEOUT:-3600}" -- \
+        bash -c "$setup" linux-run "$prefix" "$*" 2>&1 | tee "$log"
+    code=${PIPESTATUS[0]}
+    # Boat exits 1 when it cannot start a machine, like a failing test. It names the machine only once one is up.
+    grep -qE '^bx_[a-z0-9]+ ready' "$log" && exit "$code"
+    grep -q '"code":"limit_reached"' "$log" && [ "$waits" -gt 0 ] || none "Boat started no machine"
+    waits=$((waits - 1))
+    sleep 15
+done
