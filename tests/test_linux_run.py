@@ -6,7 +6,8 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'dotfiles/private_dot_local/bin/executable_linux-run'
 READY = 'echo "bx_test1234 ready in 1.0s"\n'
-BUSY = '''echo '{"code":"limit_reached","event":"error","status":429}'\nexit 1\n'''
+BUSY = {code: f'''echo '{{"code":"{code}","event":"error","status":429}}'\nexit 1\n'''
+        for code in ('limit_reached', 'rate_limited')}  # too many machines at once, too many starts a minute
 
 
 class LinuxRunTests(unittest.TestCase):
@@ -33,12 +34,14 @@ class LinuxRunTests(unittest.TestCase):
         self.assertEqual(self.run_it(), 1)
 
     def test_a_busy_account_is_retried_until_a_machine_runs_the_command(self):
-        seen = self.dir / 'seen'
-        self.fake('boat', f'if [ ! -e "{seen}" ]; then : > "{seen}"\n{BUSY}fi\n{READY}exit 0\n')
-        self.assertEqual(self.run_it(), 0)
+        for code, busy in BUSY.items():
+            with self.subTest(code):
+                seen = self.dir / code
+                self.fake('boat', f'if [ ! -e "{seen}" ]; then : > "{seen}"\n{busy}fi\n{READY}exit 0\n')
+                self.assertEqual(self.run_it(), 0)
 
     def test_an_account_that_stays_busy_exits_75(self):
-        self.fake('boat', BUSY)
+        self.fake('boat', BUSY['limit_reached'])
         self.assertEqual(self.run_it(LINUX_RUN_WAITS='1'), 75)
 
     def test_any_other_refusal_exits_75(self):

@@ -33,7 +33,7 @@ while :; do
     code=${PIPESTATUS[0]}
     # Boat exits 1 when it cannot start a machine, like a failing test. It names the machine only once one is up.
     grep -qE '^bx_[a-z0-9]+ ready' "$log" && exit "$code"
-    grep -q '"code":"limit_reached"' "$log" && [ "$waits" -gt 0 ] || none "Boat started no machine"
+    grep -qE '"code":"(limit_reached|rate_limited)"' "$log" && [ "$waits" -gt 0 ] || none "Boat started no machine"
     waits=$((waits - 1))
     sleep 15
 done
