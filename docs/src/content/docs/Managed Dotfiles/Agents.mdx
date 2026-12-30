@@ -100,10 +100,11 @@ linux-run 'bun install --frozen-lockfile && bun test'
 
 It copies the current repository to an Ubuntu machine, installs the tool versions the repository pins with mise and runs the command from the same subfolder.
 
-Boat limits machine starts per hour and day, so all sessions share up to 8 warm machines, recorded in `~/.cache/linux-run`. Each runs one command at a time and erases itself after 20 minutes without one. The next command gets a fresh copy of its repository, and anything the last one left running is ended. Tools and package caches stay. The agent instructions ask for one `linux-run` call per round of checks, not one per suite. `boat limits` shows the starts left.
+Boat limits machine starts per hour and day, so all sessions share up to 8 warm machines with 8 CPUs and 16 GB, recorded in `~/.cache/linux-run`. Each runs one command at a time and erases itself after 20 minutes without one. The next command gets a fresh copy of its repository, and anything the last one left running is ended. Tools and package caches stay. The agent instructions ask for one `linux-run` call per round of checks, not one per suite. `boat limits` shows the starts left, and `~/.cache/linux-run/history.log` has one line per command: new or reused machine, wait, run time, exit code and repository.
 
 - **Copied:** tracked files and new files Git does not ignore. Ignored files such as `.env` stay on the Mac. The copy gets one commit, so it has a `HEAD` but no history.
-- **Exit code:** the command's own, or 75 when no machine ran it. Boat uses the same code for "no machine" and a failed test, so `linux-run` tells them apart.
+- **Copied back:** what the command writes to `$LINUX_RUN_OUT`, when the caller names a local directory: `LINUX_RUN_OUT=shots linux-run '…'`.
+- **Exit code:** the command's own, or 75 when no machine finished it. Boat uses the same code for a lost machine and a failed test, so `linux-run` tells them apart.
 - **All 8 in use:** it waits for one to finish.
 - **Start refused by a Boat limit:** it retries every 15 seconds, 20 times by default (`LINUX_RUN_WAITS`), then exits 75 and the agent runs the command on the Mac.
 - **Time limit:** one hour (`LINUX_RUN_TIMEOUT`, in seconds).

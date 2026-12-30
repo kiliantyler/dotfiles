@@ -19,7 +19,9 @@ case "$1" in
         id="bx_test000$(wc -l < "$HOME/starts" | tr -d ' ')"; : > "$machines/$id"
         echo "{\"event\":\"created\",\"id\":\"$id\"}"; echo "{\"event\":\"ready\",\"id\":\"$id\"}" ;;
     extend | push) [ -e "$machines/$2" ] || gone ;;
-    exec) [ -e "$machines/$2" ] || gone; printf '%s\n' '{"data":"linux-run: running on Linux\n","type":"stdout"}'; exit "${COMMAND_EXIT:-0}" ;;
+    exec) [ -e "$machines/$2" ] || gone; printf '%s\n' '{"data":"working\n","type":"stdout"}'
+        [ -z "$LOSE_MACHINE" ] || { rm "$machines/$2"; gone; }
+        printf '%s\n' '{"exitCode":'"${COMMAND_EXIT:-0}"',"type":"exit"}'; exit "${COMMAND_EXIT:-0}" ;;
     *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
 '''
@@ -58,10 +60,14 @@ class LinuxRunTests(unittest.TestCase):
             machine.unlink()
         self.assertEqual([self.run_it(), self.starts()], [0, 2])
 
+    def test_a_machine_lost_during_the_command_exits_75(self):
+        self.fake('boat', BOAT)
+        self.assertEqual(self.run_it(LOSE_MACHINE='1'), 75)
+
     def test_a_machine_in_use_is_not_shared(self):
         # The outer command runs a second linux-run while it holds its machine.
         inner = f'[ -n "$INNER" ] || INNER=1 /bin/bash "{SCRIPT}" "bun test" || exit'
-        self.fake('boat', BOAT.replace("printf", f"{inner}; printf"))
+        self.fake('boat', BOAT.replace("printf", f"{inner}; printf", 1))
         self.assertEqual([self.run_it(), self.starts()], [0, 2])
 
     def test_a_refused_start_is_retried(self):
