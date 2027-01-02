@@ -1,5 +1,7 @@
 .DS_Store
 key.txt.age
+# bytecode the tests leave beside the scripts they import
+**/__pycache__
 
 {{ if .isWork }}
 .chezmoiscripts/sync-simlock.py

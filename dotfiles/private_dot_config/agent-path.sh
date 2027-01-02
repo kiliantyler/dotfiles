@@ -3,6 +3,13 @@
 # Claude Code writes its own PATH over the profile's, and Codex reads the profile before CODEX_THREAD_ID is set.
 case "$PATH" in "$HOME/.local/agent-bin:"*) ;; *) PATH="$HOME/.local/agent-bin:$PATH" ;; esac
 
+# Tests run tools under a throwaway HOME, where mise finds no config and every shim fails. Absolute paths survive
+# that, and the defaults keep a nested shell from resolving them against the throwaway HOME again.
+export MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.local/share/mise}"
+export MISE_CONFIG_DIR="${MISE_CONFIG_DIR:-$HOME/.config/mise}"
+export MISE_STATE_DIR="${MISE_STATE_DIR:-$HOME/.local/state/mise}"
+export MISE_CACHE_DIR="${MISE_CACHE_DIR:-$HOME/Library/Caches/mise}"
+
 # Child Bash scripts must see the same agent path, including after a runner loads its environment.
 export BASH_ENV="${BASH_ENV:-$HOME/.config/agent-path.sh}"
 if [ -n "${BASH_VERSION:-}" ]; then

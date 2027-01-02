@@ -105,6 +105,16 @@ class AgentShellTests(unittest.TestCase):
                        env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'CLAUDE_ENV_FILE': str(env_file)})
         self.assertEqual(self.path(f'. "{env_file}"')[0], '~/.local/agent-bin')
 
+    def test_mise_keeps_its_real_folders_when_a_child_changes_home(self):
+        # Tests run tools under a throwaway HOME. The child sources agent-path.sh again through BASH_ENV.
+        agent_path = self.home / '.config/agent-path.sh'
+        out = subprocess.run(['bash', '--noprofile', '--norc', '-c',
+                              f'. "{agent_path}"; HOME=/throwaway bash -c \'printenv | grep ^MISE_ | sort\''],
+                             env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True)
+        self.assertEqual(out.stdout.replace(str(self.home), '~').split(), [
+            'MISE_CACHE_DIR=~/Library/Caches/mise', 'MISE_CONFIG_DIR=~/.config/mise',
+            'MISE_DATA_DIR=~/.local/share/mise', 'MISE_STATE_DIR=~/.local/state/mise'])
+
     def test_a_codex_tool_shell_gets_the_wrapper_from_bash_env(self):
         # Codex reads the profile before CODEX_THREAD_ID is set, then starts each command in a `bash -c` that
         # reads only BASH_ENV. Its config is Codex's own file, so the script adds one key and keeps the rest.
