@@ -86,6 +86,8 @@ idiomatic_version_file_enable_tools = ["node"]   # honour .nvmrc and .node-versi
 ## What is in the global list
 
 Runtimes: node (pinned), python, go, rust, bun, pnpm, yarn, uv.
+
+mise installs the packages in `~/.default-python-packages` with each new Python version. They are the modules agents import in one-off scripts. After editing the list, run `python3 -m pip install -r ~/.default-python-packages` to add them to the current version.
 Kubernetes and infra: kubectl, kubectx, kustomize, helm, helmfile, flux2, cilium-cli, talosctl, talhelper, terraform, terragrunt, terraform-docs.
 Everything else: chezmoi, age, sops, github-cli, jq, yq, direnv, dotenvx, task, goreleaser, shellcheck, yamlfmt, editorconfig-checker, 1password-cli, act and usage. Antigravity CLI (`agy`) is not a mise tool: Google's install script puts it in `~/.local/bin` and it updates itself.
 

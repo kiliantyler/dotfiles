@@ -1,2 +1,7 @@
 pyyaml
 pillow
+numpy
+pytest
+beautifulsoup4
+jsonschema
+requests

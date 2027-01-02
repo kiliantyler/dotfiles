@@ -16,6 +16,9 @@ brew "tmux"
 brew "gnupg"
 brew "starship"
 brew "ffmpeg"
+brew "imagemagick"
+brew "fd"
+brew "libpq", link: true   # psql, pg_dump, pg_isready
 # Interpreter for long-running launchd jobs (watchdog, secret-drop, deployer): unlike /usr/bin/python3 it does not move with Xcode.
 brew "python@3.14"
 
@@ -43,7 +46,6 @@ cask "visual-studio-code"
 {{- if .isWork }}
 
 # work
-brew "libpq"   # psql, pg_dump; keg-only, PATH set in ~/.config/work/env.sh
 cask "1password"
 {{- else }}
 
