@@ -1,2 +1,10 @@
 # Login shells source .bashrc so interactive and agent-spawned shells see the same env.
 [ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+
+# ASCII BOAT SHELL INTEGRATION START boat
+case ":$PATH:" in
+  *":/Users/kilian/.ascii/bin:"*) ;;
+  *) PATH="/Users/kilian/.ascii/bin:$PATH" ;;
+esac
+export PATH
+# ASCII BOAT SHELL INTEGRATION END boat
